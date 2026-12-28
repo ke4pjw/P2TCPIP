@@ -4,3 +4,6 @@
 *.sh text eol=lf
 *.py text eol=lf
 *.c  text eol=lf
+
+# GitHub knows no Spin2: count it as its nearest language
+*.spin2 linguist-language=Propeller-Spin
