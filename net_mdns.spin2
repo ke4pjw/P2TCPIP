@@ -1,0 +1,369 @@
+{Spin2_v55}
+'' =================================================================================================
+''  net_mdns.spin2 - lets others on the network find us by name: http://myname.local/
+''
+''     net.addService(mdns.service(@"myname"))
+''
+''  * No server is needed.  Windows, macOS, Linux and phones can look up .local names.
+''  * If the name is taken already, a number is added: myname-2, myname-3, ...  See name().
+''  * Capitals make no difference: MyName.local and myname.local are the same name.
+''  * Messages from others are read where the driver has put them, never copied, and never beyond their end.
+''  * Runs in the network cog, as a service of p2_tcpip.spin2.  Use one of these in a program.
+''  * Works with a fixed address and with net_dhcp.spin2; it follows the address when that changes.
+''
+''  Not included: lists of services (DNS-SD), looking up other names, leaving out answers that the asker already
+''  has, and a decision between two hosts that claim the same name at the same moment.
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+
+CON
+  PORT     = 5353
+  GROUP    = $E000_00FB                 ' 224.0.0.251
+  TTL_S    = 120                        ' seconds that others may remember our answer
+  NAME_MAX = 32
+
+  T_A    = 1
+  T_AAAA = 28
+  T_NSEC = 47
+  T_ANY  = 255
+  C_IN   = 1
+  FLUSH  = $8000                        ' in an answer: replaces older ones.  In a question: answer me directly
+
+  PROBES   = 3
+  NUMBER_MAX = 999                      ' host[] has room for "-", three digits and the zero
+  HURRY_MAX  = 15                       ' after so many taken names we wait before each new one, as RFC 6762 asks
+  SLOW_MS    = 5000
+  LOOK_US    = 100                      ' longest search in one message, or the driver's receive buffers might overflow
+  ALL_SENT = 5                          ' step from which on everything has been sent
+
+  { the table for addService(): must match S_... in p2_tcpip.spin2 }
+  #0, S_PORT, S_PACKET, S_TICK, S_SEND, S_ADDRESS, S_SETADDR, S_LINK, S_MAC, S_LONGS
+
+DAT
+              alignl
+svc           long      0[S_LONGS]
+myIp          long      0               ' 0 = no address or no link: be silent
+step          long      0               ' probes sent, then announcements
+nextAt        long      0               ' ms
+number        long      0               ' added to the name if it is above 1
+wireLen       long      0
+out           long      0[60]           ' message being made
+base          byte      0[NAME_MAX + 1]
+host          byte      0[NAME_MAX + 8] ' name in use
+wire          byte      0[NAME_MAX + 20]        ' the same as in a DNS message: length, name, 5, "local", 0
+
+
+PUB service(pName) : p | n
+'' pName = our host name: letters, digits and "-", at most 32 characters.  Give the result to net.addService().
+  n := strsize(pName) <# NAME_MAX
+  bytefill(@base, 0, NAME_MAX + 1)
+  bytemove(@base, pName, n)
+  number := 1
+  makeName()
+  myIp := 0
+  svc[S_PORT]   := PORT
+  svc[S_PACKET] := @packet
+  svc[S_TICK]   := @tick
+  return @svc
+
+
+PUB name() : pz
+'' The name in use, without ".local"
+  return @host
+
+
+PUB ready() : yes
+'' True when the name has been checked and others can find us
+  return myIp <> 0 && step >= PROBES + 1
+
+
+' ================================================================ called by the stack: never wait here ==
+
+PUB tick() | ip, mask, gw, f
+  f := svc[S_ADDRESS]
+  ip, mask, gw := f():3
+  f := svc[S_LINK]
+  ifnot f():1
+    ip := 0
+  if ip <> myIp
+    myIp := ip
+    claim()
+  if myIp == 0 || step >= ALL_SENT || getms() - nextAt < 0
+    return
+  if step < PROBES                      ' is anybody using this name?
+    sendProbe()
+    nextAt := getms() + 250
+  else                                  ' no: tell everybody, twice
+    sendAnswer(true, false, GROUP, PORT, 0, 0)
+    nextAt := getms() + 1000
+  step++
+
+
+PUB packet(p, n, fromIp, fromPort) | flags, questions, answers, pos, same, kind, class, size, wantA, wantNone, direct, limit
+  if n < 12 || myIp == 0
+    return
+  flags     := endianw(word[p + 2])
+  questions := endianw(word[p + 4])
+  answers   := endianw(word[p + 6])
+  pos       := 12
+  wantA     := wantNone := direct := false
+  limit     := getct() + clkfreq / (1_000_000 / LOOK_US)
+
+  repeat
+    pos, same, questions := findName(p, n, pos, questions, false, limit)
+    if pos < 0 || pos + 4 > n && same
+      return
+    ifnot same
+      quit
+    kind  := endianw(word[p + pos])
+    class := endianw(word[p + pos + 2])
+    pos   += 4
+    if flags & $8000 == 0
+      if kind == T_A || kind == T_ANY
+        wantA := true
+      else
+        wantNone := true                ' we have nothing else: say so, or the asker keeps waiting
+      if class & FLUSH
+        direct := true
+
+  if flags & $8000 == 0
+    if step > PROBES && (wantA || wantNone)
+      if fromPort <> PORT               ' an ordinary DNS program: answer in its own way
+        sendAnswer(wantA, wantNone, fromIp, fromPort, word[p], kind)
+      elseif direct
+        sendAnswer(wantA, wantNone, fromIp, PORT, 0, 0)
+      else
+        sendAnswer(wantA, wantNone, GROUP, PORT, 0, 0)
+    return
+
+  repeat                                ' somebody else's answers: is our name among them?
+    pos, same, answers := findName(p, n, pos, answers, true, limit)
+    if pos < 0 || not same || pos + 10 > n
+      return
+    kind := endianw(word[p + pos])
+    size := endianw(word[p + pos + 8])
+    pos  += 10
+    if pos + size > n
+      return
+    if kind == T_A && size == 4
+      if endianl(long[p + pos]) <> myIp
+        if step == 0                    ' we have not asked yet, so this is not about our present name
+          return
+        if step <= PROBES               ' it is taken: try the next one
+          if ++number > NUMBER_MAX
+            number := 2
+          makeName()
+        claim()                         ' check (again)
+        if number > HURRY_MAX
+          nextAt += SLOW_MS
+        return
+    pos += size
+
+
+' ===================================================================================================
+
+PRI claim()
+  step   := 0
+  nextAt := getms()
+
+
+PRI makeName() | n, k, d
+' host := base, with "-2" and so on; then the form used in messages
+  bytefill(@host, 0, NAME_MAX + 8)
+  n := strsize(@base)
+  bytemove(@host, @base, n)
+  if number > 1
+    host[n++] := "-"
+    d := 1
+    repeat while number / d >= 10
+      d *= 10
+    repeat while d
+      host[n++] := number / d // 10 + "0"
+      d /= 10
+  wire[0] := n
+  bytemove(@wire[1], @host, n)
+  k := n + 1
+  wire[k++] := 5
+  bytemove(@wire[k], @"local", 6)       ' with its zero, which ends the name
+  wireLen := k + 6
+
+
+PRI findName(p, n, pos, count, isAnswer, limit) : after, same, left | w, w0, k, x, y, d, jumps
+' Search count questions (or answers) from pos on, in the message p of n bytes, for the next one with our name.
+' Capitals make no difference.  Never reads beyond the end of the message, and stops when the system counter reaches limit.
+' after = position behind the name, -1 if the message is damaged; same = found; left = how many come after it.
+' In PASM2, because long messages hold many names.
+  w0 := @wire
+  org
+              add     n, p                      ' end of the message
+              add     pos, p
+              mov     left, count
+.record       mov     after, #0
+              tjz     left, #.none
+              getct   x
+              sub     x, limit
+              tjns    x, #.none                 ' time is up
+              sub     left, #1
+              neg     same, #1
+              mov     jumps, #8
+              mov     w, w0
+.label        cmp     pos, n            wcz
+        if_ae jmp     #.bad
+              rdbyte  k, pos                    ' length of this part of the name
+              add     pos, #1
+              cmp     k, #$C0           wc
+        if_ae jmp     #.pointer
+              cmp     k, #64            wc
+        if_ae jmp     #.bad
+              mov     x, pos
+              add     x, k
+              cmp     x, n              wcz
+        if_a  jmp     #.bad
+              tjz     same, #.skip
+              rdbyte  x, w
+              add     w, #1
+              cmp     x, k              wz
+        if_ne mov     same, #0
+        if_ne jmp     #.skip
+              tjz     k, #.end
+.char         rdbyte  x, pos
+              add     pos, #1
+              rdbyte  y, w
+              add     w, #1
+              mov     d, x
+              sub     d, #"A"
+              cmp     d, #26            wc
+        if_b  or      x, #$20                   ' lower case
+              mov     d, y
+              sub     d, #"A"
+              cmp     d, #26            wc
+        if_b  or      y, #$20
+              cmp     x, y              wz
+        if_ne mov     same, #0
+              djnz    k, #.char
+              jmp     #.label
+.skip         tjz     k, #.end
+              add     pos, k
+              jmp     #.label
+.pointer      cmp     pos, n            wcz     ' the rest is somewhere else in the message
+        if_ae jmp     #.bad
+              djz     jumps, #.bad
+              rdbyte  x, pos
+              add     pos, #1
+              cmp     after, #0         wz
+        if_e  mov     after, pos
+              tjz     same, #.end               ' not ours anyway: do not follow it, or a circle takes long
+              and     k, #$3F
+              shl     k, #8
+              or      k, x
+              mov     pos, p
+              add     pos, k
+              jmp     #.label
+.end          cmp     after, #0         wz
+        if_e  mov     after, pos
+              tjnz    same, #.found
+              mov     pos, after                ' not ours: go to the next one
+              tjz     isAnswer, #.question
+              add     pos, #8
+              mov     x, pos
+              add     x, #2
+              cmp     x, n              wcz
+        if_a  jmp     #.bad
+              rdbyte  x, pos                    ' size of its data
+              add     pos, #1
+              rdbyte  y, pos
+              shl     x, #8
+              or      x, y
+              add     pos, #1
+              add     pos, x
+              jmp     #.check
+.question     add     pos, #4
+.check        cmp     pos, n            wcz
+        if_be jmp     #.record
+.bad          mov     same, #0
+              neg     after, #1
+              jmp     #.done
+.found        sub     after, p
+              jmp     #.done
+.none         mov     same, #0
+              mov     after, pos
+              sub     after, p
+.done
+  end
+
+
+PRI sendProbe() | p
+' Ask for our name, and say what we are going to answer
+  p := putHeader(0, 0, 1, 0, 1)
+  bytemove(p, @wire, wireLen)
+  p := put2(p + wireLen, T_ANY)
+  p := put2(p, C_IN)
+  p := putA(p, C_IN, TTL_S, true)
+  sendUdp(PORT, GROUP, PORT, @out, p - @out, 255)
+
+
+PRI sendAnswer(withA, withNone, ip, toPort, id, kind) | p, legacy, seconds, class
+' withA: our address.  withNone: "there is only an address".  id and kind are for ordinary DNS programs.
+  legacy  := toPort <> PORT
+  seconds := legacy ? 10 : TTL_S
+  class   := legacy ? C_IN : C_IN | FLUSH
+  p := putHeader(id, $8400, legacy ? 1 : 0, (withA ? 1 : 0) + (withNone ? 1 : 0), 0)
+  if legacy                             ' repeat the question
+    bytemove(p, @wire, wireLen)
+    p := put2(p + wireLen, kind)
+    p := put2(p, C_IN)
+  if withA
+    p := putA(p, class, seconds, legacy)
+  if withNone
+    p := putName(p, legacy || withA)
+    p := put2(p, T_NSEC)
+    p := put2(p, class)
+    p := put4(p, seconds)
+    p := put2(p, 5)
+    p := put2(p, $C00C)                 ' next name: ours again
+    byte[p++] := 0                      ' types 0 .. 255
+    byte[p++] := 1                      ' 1 byte
+    byte[p++] := $40                    ' type 1 = A
+  sendUdp(PORT, ip, toPort, @out, p - @out, 255)
+
+
+PRI sendUdp(sport, ip, toPort, p, n, hops) | f
+  f := svc[S_SEND]                      ' filled in by addService()
+  f(sport, ip, toPort, p, n, hops)
+
+
+PRI putHeader(id, flags, questions, answers, authority) : p
+  out.word[0] := id                     ' as it was received
+  p := put2(@out + 2, flags)
+  p := put2(p, questions)
+  p := put2(p, answers)
+  p := put2(p, authority)
+  p := put2(p, 0)
+
+
+PRI putName(p, again) : after
+' Our name, or, if it is in the message already, a pointer to the first one
+  if again
+    return put2(p, $C00C)
+  bytemove(p, @wire, wireLen)
+  return p + wireLen
+
+
+PRI putA(p, class, seconds, again) : after
+  p := putName(p, again)
+  p := put2(p, T_A)
+  p := put2(p, class)
+  p := put4(p, seconds)
+  p := put2(p, 4)
+  return put4(p, myIp)
+
+
+PRI put2(p, v) : after
+  byte[p]     := v >> 8
+  byte[p + 1] := v
+  return p + 2
+
+
+PRI put4(p, v) : after
+  return put2(put2(p, v >> 16), v)

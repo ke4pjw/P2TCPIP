@@ -1,0 +1,116 @@
+{Spin2_v55}
+'' =================================================================================================
+''  services_test.spin2 - DHCP, mDNS and a small test service, together with normal traffic
+''
+''  Starts without an address.  TCP and UDP echo on port 7, E1.31 counter, test service on UDP port 4000.
+''  Shows a line whenever something changes, and the counters every 5 seconds.
+''
+''     spinc -L . -d -r -p COM6 -t test/services/services_test.spin2          from the project folder
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+CON
+  _clkfreq = 300_000_000
+  PHY_BASE = 0
+  STACK = 200
+  LINE  = 512
+  FILL  = $5AC3_1E77
+
+OBJ
+  eth  : "eth_lan8720"
+  net  : "p2_tcpip"
+  dhcp : "net_dhcp"
+  mdns : "net_mdns"
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]
+  long  stk[4 * STACK]
+  long  buf[4 * LINE / 4]
+  long  svc[net.S_LONGS], ticks, asks, e131
+
+
+PUB main() | bad, t, ip, was, mask, gw, st, stWas, a, b, c, k, s
+  eth.setPins(PHY_BASE)
+  bad := 0
+  if net.addService(@svc) <> net.E_STATE || net.setAddress(1, 1, 1) <> net.E_STATE || net.waitReady(0) <> net.E_STATE
+    bad += 1
+  longfill(@netMem, FILL, net.TASK_LONGS)
+#ifdef NET_TASK
+  net.runAsTask()
+#endif
+  k := net.start(eth.driver(), @netMem, 0, 0, 0)
+  if net.waitReady(50) <> net.E_TIMEOUT
+    bad += 10
+  if net.udpSend(net.udpOpen(1234), 1, 1, @buf, 1) <> net.E_NOADDR || net.tcpConnect(1, 1, 100) <> net.E_NOADDR
+    bad += 100
+  svc[net.S_PORT]   := 4000
+  svc[net.S_PACKET] := @testPacket
+  svc[net.S_TICK]   := @testTick
+  if net.addService(@svc) || net.addService(dhcp.service(@"P2test")) || net.addService(mdns.service(@"P2test"))
+    bad += 1000
+  svc[net.S_PORT] := 4000
+  if net.addService(@svc) || net.addService(@svc) <> net.E_NOSOCK      ' the 4th fits, the 5th does not
+    bad += 10000
+  debug("start ", sdec_(k), "  wrong results ", udec_(bad))
+
+  net.udpHandler(net.udpOpen(5568), @onE131)
+  net.tcpListen(7)
+  taskspin(NEWTASK, tcpEcho(0), @stk)
+  taskspin(NEWTASK, tcpEcho(1), @stk[STACK])
+  taskspin(NEWTASK, udpEcho(2), @stk[2 * STACK])
+
+  was := stWas := -1
+  t := getms()
+  repeat
+    tasknext()
+    ip, mask, gw := net.address()
+    st := dhcp.state()
+    if ip <> was || st <> stWas
+      was   := ip
+      stWas := st
+      a, b  := dhcp.lease()
+      debug(udec_(getms()), " ms: address ", uhex_(ip), " mask ", uhex_(mask), " gateway ", uhex_(gw), " dhcp state ", udec_(st), " lease ", sdec_(a))
+    if getms() - t >= 5000
+      t := getms()
+      a, b, c, s, ip := net.stats()
+      debug("frames in ", udec_(a), " out ", udec_(b))
+      a, b, c := net.rxStats()
+      k := net.TASK_LONGS
+      repeat while k > 0 && netMem[k - 1] == FILL
+        k--
+      debug("name ", zstr_(mdns.name()), " ready ", sdec_(mdns.ready()), " longest call ", udec_(net.serviceMax()), " us, ticks ", udec_(ticks), " asks ", udec_(asks), " stack ", udec_(k), " full ", udec_(c), " E1.31 ", udec_(e131))
+
+
+PUB testTick()
+  ticks++
+
+
+PUB testPacket(p, n, ip, port)
+' Answer with the same data and a time to live of 7
+  asks++
+  net.serviceSend(4000, ip, port, p, n, 7)
+
+
+PUB onE131(p, n, ip, port)
+  e131++
+
+
+PRI tcpEcho(id) | s, n, p
+  p := @buf + id * LINE
+  repeat
+    s := net.tcpAccept(7, net.FOREVER)
+    repeat
+      n := net.tcpRecv(s, p, LINE, 60_000)
+      if n <= 0
+        quit
+      net.tcpSend(s, p, n)
+    debug("echo ended with ", sdec_(n))
+    net.tcpClose(s)
+
+
+PRI udpEcho(id) | u, n, ip, port, p
+  p := @buf + id * LINE
+  u := net.udpOpen(7)
+  repeat
+    n, ip, port := net.udpRecv(u, p, LINE, net.FOREVER)
+    net.udpSend(u, ip, port, p, n <# LINE)

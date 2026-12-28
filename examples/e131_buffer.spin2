@@ -1,0 +1,84 @@
+{Spin2_v55}
+'' E1.31 (sACN) to a buffer: keeps the latest 512 levels of each universe in hub RAM, ready for any cog to use.
+'' Send unicast to 192.168.1.50, or multicast.  Compile with debug on to see the messages.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+CON
+  _clkfreq = 300_000_000
+  PHY_BASE = 0                          ' first pin of the Ethernet board, a multiple of 8
+
+  E131_PORT      = 5568
+  FIRST_UNIVERSE = 1
+  UNIVERSES      = 8                    ' universes 1 .. 8
+
+  { where things are in an E1.31 data packet, in bytes.  Numbers in it have their high byte first. }
+  P_ID       = 4                        ' "ASC-E1.17"
+  P_ROOT     = 18                       ' long: 4 = data
+  P_FRAMING  = 40                       ' long: 2 = levels
+  P_SEQUENCE = 111                      ' counts up with each packet of a universe
+  P_OPTIONS  = 112                      ' bit 7 = preview only
+  P_UNIVERSE = 113                      ' word
+  P_COUNT    = 123                      ' word: number of levels + 1
+  P_START    = 125                      ' DMX start code: 0 = levels
+  P_LEVELS   = 126
+
+OBJ
+  eth : "../eth_lan8720"
+  net : "../p2_tcpip"
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]       ' memory for 4 TCP and 4 UDP sockets
+  byte  levels[UNIVERSES * 512]         ' universe 1 first
+  long  packets[UNIVERSES]              ' packets received for each universe
+  long  missed                          ' packets that never arrived, from gaps in the sequence numbers
+  byte  sequence[UNIVERSES]
+
+
+PUB main() | r, i
+  eth.setPins(PHY_BASE)
+  r := net.start(eth.driver(), @netMem, net.ip4(192,168,1,50), net.ip4(255,255,255,0), net.ip4(192,168,1,1))
+  if r < 0
+    debug("Ethernet did not start, error ", sdec_(r))
+    repeat
+
+  net.udpHandler(net.udpOpen(E131_PORT), @onE131)
+
+  ' Your lighting code goes here.  This example shows the first levels of each universe once a second.
+  repeat
+    waitms(1000)
+    repeat i from 0 to UNIVERSES - 1
+      if packets[i]
+        debug("universe ", udec_(FIRST_UNIVERSE + i), " packets ", udec_(packets[i]), " levels ", uhex_byte_array_(@levels[i * 512], 8))
+    debug("missed ", udec_(missed))
+
+
+PUB onE131(p, n, fromIp, fromPort) | u, count, gap
+'' Called by the network cog for each packet.  Be quick, and never wait in here.
+  if n < P_LEVELS || not strcompn(p + P_ID, @"ASC-E1.17", 9)
+    return
+  if endianl(long[p + P_ROOT]) <> 4 || endianl(long[p + P_FRAMING]) <> 2
+    return
+  if byte[p + P_START] <> 0 || byte[p + P_OPTIONS] & $80
+    return
+  u     := endianw(word[p + P_UNIVERSE]) - FIRST_UNIVERSE
+  count := endianw(word[p + P_COUNT]) - 1
+  if u < 0 || u >= UNIVERSES || count < 0 || count > 512 || count > n - P_LEVELS
+    return
+
+  gap := (byte[p + P_SEQUENCE] - sequence[u]) signx 7
+  if packets[u] && gap <= 0 && gap > -20
+    return                              ' an old packet that was overtaken by a newer one
+  if packets[u] && gap > 1
+    missed += gap - 1
+  sequence[u] := byte[p + P_SEQUENCE]
+  packets[u]++
+  bytemove(@levels + u * 512, p + P_LEVELS, count)
+
+
+PRI strcompn(p1, p2, n) : same | i
+' Compare n bytes
+  repeat i from 0 to n - 1
+    if byte[p1][i] <> byte[p2][i]
+      return false
+  return true

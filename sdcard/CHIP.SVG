@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" role="img" aria-label="The Propeller 2 chip: eight cogs around one hub">
+<g fill="#c9c4b4">
+<path d="M62.0 18h6v26h-6zM62.0 356h6v26h-6zM18 62.0v6h26v-6zM356 62.0v6h26v-6z"/>
+<path d="M73.2 18h6v26h-6zM73.2 356h6v26h-6zM18 73.2v6h26v-6zM356 73.2v6h26v-6z"/>
+<path d="M84.4 18h6v26h-6zM84.4 356h6v26h-6zM18 84.4v6h26v-6zM356 84.4v6h26v-6z"/>
+<path d="M95.6 18h6v26h-6zM95.6 356h6v26h-6zM18 95.6v6h26v-6zM356 95.6v6h26v-6z"/>
+<path d="M106.8 18h6v26h-6zM106.8 356h6v26h-6zM18 106.8v6h26v-6zM356 106.8v6h26v-6z"/>
+<path d="M118.0 18h6v26h-6zM118.0 356h6v26h-6zM18 118.0v6h26v-6zM356 118.0v6h26v-6z"/>
+<path d="M129.2 18h6v26h-6zM129.2 356h6v26h-6zM18 129.2v6h26v-6zM356 129.2v6h26v-6z"/>
+<path d="M140.4 18h6v26h-6zM140.4 356h6v26h-6zM18 140.4v6h26v-6zM356 140.4v6h26v-6z"/>
+<path d="M151.6 18h6v26h-6zM151.6 356h6v26h-6zM18 151.6v6h26v-6zM356 151.6v6h26v-6z"/>
+<path d="M162.8 18h6v26h-6zM162.8 356h6v26h-6zM18 162.8v6h26v-6zM356 162.8v6h26v-6z"/>
+<path d="M174.0 18h6v26h-6zM174.0 356h6v26h-6zM18 174.0v6h26v-6zM356 174.0v6h26v-6z"/>
+<path d="M185.2 18h6v26h-6zM185.2 356h6v26h-6zM18 185.2v6h26v-6zM356 185.2v6h26v-6z"/>
+<path d="M196.4 18h6v26h-6zM196.4 356h6v26h-6zM18 196.4v6h26v-6zM356 196.4v6h26v-6z"/>
+<path d="M207.6 18h6v26h-6zM207.6 356h6v26h-6zM18 207.6v6h26v-6zM356 207.6v6h26v-6z"/>
+<path d="M218.8 18h6v26h-6zM218.8 356h6v26h-6zM18 218.8v6h26v-6zM356 218.8v6h26v-6z"/>
+<path d="M230.0 18h6v26h-6zM230.0 356h6v26h-6zM18 230.0v6h26v-6zM356 230.0v6h26v-6z"/>
+<path d="M241.2 18h6v26h-6zM241.2 356h6v26h-6zM18 241.2v6h26v-6zM356 241.2v6h26v-6z"/>
+<path d="M252.4 18h6v26h-6zM252.4 356h6v26h-6zM18 252.4v6h26v-6zM356 252.4v6h26v-6z"/>
+<path d="M263.6 18h6v26h-6zM263.6 356h6v26h-6zM18 263.6v6h26v-6zM356 263.6v6h26v-6z"/>
+<path d="M274.8 18h6v26h-6zM274.8 356h6v26h-6zM18 274.8v6h26v-6zM356 274.8v6h26v-6z"/>
+<path d="M286.0 18h6v26h-6zM286.0 356h6v26h-6zM18 286.0v6h26v-6zM356 286.0v6h26v-6z"/>
+<path d="M297.2 18h6v26h-6zM297.2 356h6v26h-6zM18 297.2v6h26v-6zM356 297.2v6h26v-6z"/>
+<path d="M308.4 18h6v26h-6zM308.4 356h6v26h-6zM18 308.4v6h26v-6zM356 308.4v6h26v-6z"/>
+<path d="M319.6 18h6v26h-6zM319.6 356h6v26h-6zM18 319.6v6h26v-6zM356 319.6v6h26v-6z"/>
+<path d="M330.8 18h6v26h-6zM330.8 356h6v26h-6zM18 330.8v6h26v-6zM356 330.8v6h26v-6z"/>
+</g>
+<rect x="42" y="42" width="316" height="316" rx="10" fill="#1d2326"/>
+<circle cx="66" cy="66" r="7" fill="none" stroke="#5b676b" stroke-width="2"/>
+<g stroke="#e8a33d" stroke-width="2.5">
+<path d="M237.0 215.3L281.3 233.7"/>
+<path d="M215.3 237.0L233.7 281.3"/>
+<path d="M184.7 237.0L166.3 281.3"/>
+<path d="M163.0 215.3L118.7 233.7"/>
+<path d="M163.0 184.7L118.7 166.3"/>
+<path d="M184.7 163.0L166.3 118.7"/>
+<path d="M215.3 163.0L233.7 118.7"/>
+<path d="M237.0 184.7L281.3 166.3"/>
+</g>
+<circle cx="200" cy="200" r="42" fill="#e8a33d"/>
+<g font-family="Consolas,Menlo,monospace" text-anchor="middle">
+<text x="200" y="207" font-size="20" font-weight="700" fill="#1d2326">HUB</text>
+<circle cx="157.1" cy="96.5" r="27" fill="#2f7f86"/><text x="157.1" y="104.5" font-size="22" fill="#fff">0</text>
+<circle cx="242.9" cy="96.5" r="27" fill="#2f7f86"/><text x="242.9" y="104.5" font-size="22" fill="#fff">1</text>
+<circle cx="303.5" cy="157.1" r="27" fill="#2f7f86"/><text x="303.5" y="165.1" font-size="22" fill="#fff">2</text>
+<circle cx="303.5" cy="242.9" r="27" fill="#2f7f86"/><text x="303.5" y="250.9" font-size="22" fill="#fff">3</text>
+<circle cx="242.9" cy="303.5" r="27" fill="#2f7f86"/><text x="242.9" y="311.5" font-size="22" fill="#fff">4</text>
+<circle cx="157.1" cy="303.5" r="27" fill="#2f7f86"/><text x="157.1" y="311.5" font-size="22" fill="#fff">5</text>
+<circle cx="96.5" cy="242.9" r="27" fill="#2f7f86"/><text x="96.5" y="250.9" font-size="22" fill="#fff">6</text>
+<circle cx="96.5" cy="157.1" r="27" fill="#2f7f86"/><text x="96.5" y="165.1" font-size="22" fill="#fff">7</text>
+</g>
+</svg>

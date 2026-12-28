@@ -1,0 +1,456 @@
+{Spin2_v55}
+'' =================================================================================================
+''  eth_enc624j600.spin2 - raw Ethernet frame driver for Microchip's ENC624J600 and ENC424J600, over SPI
+''
+''     eth.setPins(cs, sck, si, so)                       ' any four pins; si and so are the chip's names
+''     net.start(eth.driver(), @netMem, ...)
+''
+''  * Everything about the chip happens in a cog of its own, which start() creates.  The other methods only
+''    exchange frames with that cog through buffers in hub RAM, so the stack never waits for SPI, except in
+''    tx() when all transmit buffers are full.
+''  * Works with 10 and 100 Mb/s, full and half duplex.  SPI limits the speed to about 1.5 MB/s.
+''  * Wiring: CS, SCK, SI, SO and ground.  The chip's INT/SPISEL pin must have a pull-up resistor (100 k) to
+''    3.3 V: that selects SPI when the power comes on.  The interrupt itself is not used.
+''  * The chip has a factory MAC address.
+''
+''  Written from data sheet DS39935C.  Tested at 300 MHz with a real ENC624J600: see DESIGN.md, steps 7 and 9.
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+
+CON
+
+  { method table for the stack: keep in step with p2_tcpip.spin2 }
+  DRV_VERSION = $4554_4801              ' "ETH", version 1
+  #0, D_VERSION, D_MAXFRAME, D_GETMAC, D_START, D_RXFRAME, D_RXDONE, D_TX, D_LINKUP, D_STATS, D_LONGS
+
+  MAX_FRAME = 1514                      ' largest frame tx() can send, without CRC
+  MAX_SCK   = 14_000_000                ' Hz, from the data sheet
+  RX_BUFS   = 4                         ' frames in hub RAM on their way to the stack, MUST be a power of 2
+  TX_BUFS   = 4                         ' frames in hub RAM on their way to the chip, MUST be a power of 2
+  BUF_SIZE  = 1536                      ' bytes for each of them
+  STACK     = 128                       ' longs for the driver's cog
+
+  { the chip's memory: two transmit buffers, the rest is the receive ring }
+  MAX_IN    = 1522                      ' longest frame accepted, without CRC (with room for a VLAN tag)
+  TX_SIZE   = $0600
+  RX_START  = 2 * TX_SIZE
+  RX_END    = $6000
+
+  { SPI commands }
+  RCRU      = $20                       ' read, write, set bits, clear bits: followed by a register address
+  WCRU      = $22
+  BFSU      = $24
+  BFCU      = $26
+  WGPDATA   = $2A                       ' write at EGPWRPT
+  RRXDATA   = $2C                       ' read at ERXRDPT
+  WRXRDPT   = $64
+  WGPWRPT   = $6C
+  SETETHRST = $CA
+  SETPKTDEC = $CC
+  SETTXRTS  = $D4
+  ENABLERX  = $E8
+
+  { registers }
+  ETXST     = $00                       ' and ETXLEN
+  ERXST     = $04                       ' and ERXTAIL
+  ERXTAIL   = $06
+  EUDAST    = $16
+  ESTAT     = $1A
+  EIR       = $1C
+  ECON1     = $1E
+  ERXFCON   = $34
+  MACON2    = $42
+  MABBIPG   = $44
+  MAADR3    = $60
+  MAADR2    = $62
+  MAADR1    = $64
+  ECON2     = $6E
+
+  { bits }
+  CLKRDY    = $1000                     ' ESTAT
+  PHYDPX    = $0400
+  PHYLNK    = $0100
+  RXABTIF   = $0002                     ' EIR: a frame was lost because the ring was full
+  TXRTS     = $0002                     ' ECON1
+  TXRST     = $0040                     ' ECON2
+  RXRST     = $0020
+  FILTERS   = $005B                     ' good CRC, not too short, and for us, multicast or broadcast
+  MACON2_OK = $40B2                     ' pad and add the CRC; bit 0 = full duplex
+  RX_OK     = $0080                     ' in the receive status
+
+  #1, CMD_MAC, CMD_START                ' orders for the driver's cog
+
+VAR
+
+  { shared: who writes it }
+  long  cog                             ' stack's side: cog + 1, 0 = none
+  long  request, answer, macPtr         ' stack's side gives an order in request; the driver's cog answers and clears it
+  long  rxPut, rxGet                    ' frames received: driver's cog; frames released: stack's side
+  long  txPut, txGet                    ' frames queued: stack's side; frames taken: driver's cog
+  long  rxLen[RX_BUFS], txLen[TX_BUFS]
+  long  link, cGood, cBad, cFull, working       ' driver's cog
+  long  rxbuf[RX_BUFS * BUF_SIZE / 4]
+  long  txq[TX_BUFS * BUF_SIZE / 4]
+
+  { settings, made before start() }
+  long  pinCs, pinSck, pinSi, pinSo, maxHz
+
+  { only for the driver's cog }
+  long  half
+  long  tmp[2]                          ' what the chip sent
+  long  nextRx                          ' address in the chip of the next received frame
+  long  txBuf, duplex, linkMs, statMs
+  long  stk[STACK]
+
+DAT
+              alignl
+drvTable      long      0[D_LONGS]
+
+
+PUB setPins(cs, sck, si, so)
+'' Set the four pins.  Call this before the stack's start().
+  pinCs  := cs
+  pinSck := sck
+  pinSi  := si
+  pinSo  := so
+  maxHz  := MAX_SCK
+
+
+PUB setSpeed(hz)
+'' Use a slower SPI clock, for long wires or level shifters.  Call it after setPins(), before the stack's start().
+  maxHz := 10_000 #> hz <# MAX_SCK
+
+
+PUB driver() : p
+'' Address of the method table for the stack's start()
+  drvTable[D_VERSION]  := DRV_VERSION
+  drvTable[D_MAXFRAME] := MAX_FRAME
+  drvTable[D_GETMAC]   := @getMac
+  drvTable[D_START]    := @start
+  drvTable[D_RXFRAME]  := @rxFrame
+  drvTable[D_RXDONE]   := @rxDone
+  drvTable[D_TX]       := @tx
+  drvTable[D_LINKUP]   := @linkUp
+  drvTable[D_STATS]    := @stats
+  return @drvTable
+
+
+PUB getMac(pMac) : ok
+'' Read the chip's factory MAC address into 6 bytes at pMac.  Resets the chip.  False if no chip answers.
+  return order(CMD_MAC, pMac)
+
+
+PUB start(pMac) : ok
+'' Start the chip.  pMac points to 6 bytes.  False if no chip answers or no cog is free.
+  return order(CMD_START, pMac)
+
+
+PUB stop()
+  if cog
+    cogstop(cog - 1)
+    cog := 0
+  working := false
+
+
+PUB rxFrame() : p, len | i
+'' Oldest received frame, without CRC.  len = 0 if there is none.  Call rxDone() to release it.
+  if rxPut <> rxGet
+    i   := rxGet & (RX_BUFS - 1)
+    p   := @rxbuf + i * BUF_SIZE
+    len := rxLen[i]
+
+
+PUB rxDone()
+  rxGet++
+
+
+PUB tx(p, len) | i, t
+'' Queue one frame, 14 .. MAX_FRAME bytes without CRC.  Returns when p can be used again.  Waits only when all
+'' transmit buffers are full.  The chip pads short frames.
+  ifnot link
+    return                              ' nobody would hear it
+  t := getms()
+  repeat while txPut - txGet >= TX_BUFS
+    if getms() - t > 100                ' far longer than the driver's cog can take: it has stopped
+      return
+  i   := txPut & (TX_BUFS - 1)
+  len <#= MAX_FRAME
+  bytemove(@txq + i * BUF_SIZE, p, len)
+  txLen[i] := len
+  txPut++                               ' last: the driver's cog now takes it
+
+
+PUB linkUp() : up
+  return link
+
+
+PUB stats() : good, bad, full
+'' full counts at most 10 times a second: the chip only tells that it has lost frames, not how many
+  return cGood, cBad, cFull
+
+
+PRI order(what, pMac) : ok
+' Let the driver's cog do something and wait for the answer.  Creates the cog if there is none.
+  if working                            ' started before: begin again
+    stop()
+  ifnot cog
+    request := 0
+    cog := cogspin(NEWCOG, run(), @stk) + 1
+    ifnot cog
+      return false
+  macPtr  := pMac
+  request := what
+  repeat while request
+  ifnot ok := answer
+    stop()
+
+
+' ======================================================================================== driver's cog ==
+' Only this cog touches the pins.  Everything below runs in it.
+
+PRI run() | c
+  repeat
+    if c := request
+      if c == CMD_MAC                   ' not with "? :", which would call both
+        answer := readMac(macPtr)
+      else
+        answer := setUp(macPtr)
+      working := c == CMD_START && answer
+      request := 0                      ' last: the other side now goes on
+      if working
+        repeat
+          work()
+
+
+PRI readMac(pMac) : ok | i, r, any
+  ifnot reset()
+    return false
+  any := 0
+  repeat i from 0 to 2
+    r := readReg(MAADR1 - 2 * i)        ' the first byte on the cable is the low byte of MAADR1
+    byte[pMac][2 * i]     := r
+    byte[pMac][2 * i + 1] := r >> 8
+    any |= r
+  return any <> 0 && (byte[pMac] & 1) == 0
+
+
+PRI setUp(pMac) : ok | i
+  ifnot reset()
+    return false
+  repeat i from 0 to 2
+    writeReg(MAADR1 - 2 * i, byte[pMac][2 * i] | byte[pMac][2 * i + 1] << 8)
+  writeReg(ERXFCON, FILTERS)
+  cGood := cBad := cFull := 0
+  rxPut := rxGet := txPut := txGet := 0
+  txBuf := link := 0
+  duplex := 1                           ' neither true nor false: not known yet
+  linkMs := statMs := getms()
+  startRx()
+  return true
+
+
+PRI work() | st
+' One pass: at most one frame in each direction, so that neither holds up the other
+  st := readReg(ESTAT)
+  if getms() - linkMs >= 20
+    linkMs := getms()
+    checkLink(st)
+  if st & $FF && st <> $FFFF && rxPut - rxGet < RX_BUFS   ' frames waiting in the chip, and room here
+    receive()
+  if txPut <> txGet
+    transmit()
+  if getms() - statMs >= 100
+    statMs := getms()
+    if readReg(EIR) & RXABTIF
+      clearBits(EIR, RXABTIF)
+      cFull++
+
+
+PRI checkLink(st) | d, up
+  up := (st & PHYLNK) <> 0 && st <> $FFFF
+  d  := (st & PHYDPX) <> 0
+  if up && d <> duplex                  ' the chip does not pass on by itself what was agreed with the other side
+    duplex := d
+    writeReg(MACON2, MACON2_OK | (d & 1))
+    writeReg(MABBIPG, d ? $15 : $12)
+  link := up
+
+
+PRI receive() | h, n, i
+' Copy the oldest frame from the chip to hub RAM
+  command(WRXRDPT | nextRx << 8, 3)
+  xfer(RRXDATA, 1, @tmp, 8, true)       ' address of the next frame, length with CRC, status
+  n   := tmp.word[1] - 4
+  h   := tmp.word[0]
+  if h < RX_START || h >= RX_END || h & 1 || n < 14 || n > MAX_IN
+    cBad++                              ' we have lost our place: begin again with an empty ring
+    restartRx()
+    return
+  if tmp[1] & RX_OK
+    i := rxPut & (RX_BUFS - 1)
+    xfer(RRXDATA, 1, @rxbuf + i * BUF_SIZE, n, true)
+    rxLen[i] := n
+    cGood++
+    rxPut++                             ' last: the stack now sees it
+  else
+    cBad++
+  nextRx := h
+  writeReg(ERXTAIL, (h == RX_START ? RX_END : h) - 2)   ' its room in the chip is free again
+  command(SETPKTDEC, 1)
+
+
+PRI transmit() | i, len, t
+' Copy the oldest queued frame to the chip and let the chip send it
+  i   := txGet & (TX_BUFS - 1)
+  len := txLen[i]
+  ifnot link
+    txGet++                             ' nobody would hear it
+    return
+  command(WGPWRPT | txBuf << 8, 3)      ' the other buffer in the chip may still be going out
+  xfer(WGPDATA, 1, @txq + i * BUF_SIZE, len, false)
+  txGet++                               ' its room in hub RAM is free again
+  t := getms()
+  repeat while readReg(ECON1) & TXRTS
+    if getms() - t > 20                 ' longer than any frame takes: the transmitter hangs
+      setBits(ECON2, TXRST)             ' this ends the transmission
+      clearBits(ECON2, TXRST)
+      cBad++
+      quit
+  writeReg2(ETXST, txBuf, len)
+  command(SETTXRTS, 1)
+  txBuf := TX_SIZE - txBuf
+
+
+PRI reset() : ok | t
+' Reset the chip in the way the data sheet asks for.  True if it answers.
+  pinh(pinCs)
+  pinl(pinSck)
+  pinl(pinSi)
+  pinf(pinSo)
+  half := (clkfreq + 2 * maxHz - 1) / (2 * maxHz) #> 8  ' clocks for half an SPI clock, rounded up
+
+  t := getms()
+  repeat                                ' it may still be starting up
+    if getms() - t > 100
+      return false
+    writeReg(EUDAST, $1234)
+  until readReg(EUDAST) == $1234
+  repeat until readReg(ESTAT) & CLKRDY
+    if getms() - t > 100
+      return false
+  command(SETETHRST, 1)
+  waitus(50)                            ' at least 25
+  if readReg(EUDAST) <> 0
+    return false
+  waitus(500)                           ' at least 256, for the part that drives the cable
+  return true
+
+
+PRI startRx()
+  nextRx := RX_START
+  writeReg2(ERXST, RX_START, RX_END - 2)        ' this also sets the chip's write position
+  command(ENABLERX, 1)
+
+
+PRI restartRx()
+' Empty the ring and begin again
+  setBits(ECON2, RXRST)                 ' this also stops receiving
+  clearBits(ECON2, RXRST)
+  repeat 255
+    ifnot readReg(ESTAT) & $FF
+      quit
+    command(SETPKTDEC, 1)
+  startRx()
+
+
+PRI readReg(r) : v
+  tmp := 0
+  xfer(RCRU | r << 8, 2, @tmp, 2, true)
+  return tmp
+
+
+PRI writeReg(r, v)
+' Always both bytes, low byte first: the MA... registers need that
+  command(WCRU | r << 8 | v << 16, 4)
+
+
+PRI writeReg2(r, v1, v2) | v
+' Two registers in a row
+  v := v1 | v2 << 16
+  xfer(WCRU | r << 8, 2, @v, 4, false)
+
+
+PRI setBits(r, v)
+' Not for registers that begin with MA or MI
+  command(BFSU | r << 8 | v << 16, 4)
+
+
+PRI clearBits(r, v)
+  command(BFCU | r << 8 | v << 16, 4)
+
+
+PRI command(cmd, n)
+  xfer(cmd, n, 0, 0, false)
+
+
+PRI xfer(cmd, nc, p, n, reading) | cs, sck, si, so, wo, wi, wh, gap, d
+' One SPI exchange: nc bytes from cmd, low byte first; then n bytes to p (reading) or from p.
+' Mode 0: SCK rests low, both sides change data after it falls and read it while it is high.
+  cs  := pinCs
+  sck := pinSck
+  si  := pinSi
+  so  := pinSo
+  wo  := half - 6                       ' waits that make each half of SCK "half" clocks long
+  wi  := half - 4
+  wh  := half - 8
+  gap := clkfreq / 18_000_000           ' over 50 ns before the first and after the last SCK
+  org
+              cmp     reading, #0       wz
+        if_z  rdfast  #0, p
+        if_nz wrfast  #0, p
+              drvl    cs
+              waitx   gap
+.cmd          mov     d, cmd
+              shr     cmd, #8
+              call    #.out
+              djnz    nc, #.cmd
+              tjz     n, #.end
+              cmp     reading, #0       wz
+        if_nz jmp     #.read
+
+.write        rfbyte  d
+              call    #.out
+              djnz    n, #.write
+              jmp     #.end
+
+.read         rep     @.in, #8
+              drvl    sck
+              waitx   wi
+              drvh    sck
+              waitx   wh
+              testp   so                wc
+              rcl     d, #1
+.in
+              wfbyte  d
+              djnz    n, #.read
+              rdfast  #0, p                     ' wait until all of it is in hub RAM
+
+.end          drvl    sck
+              waitx   gap
+              drvh    cs
+              waitx   gap
+              jmp     #.done
+
+.out          shl     d, #24
+              rep     @.bit, #8
+              shl     d, #1             wc
+              drvl    sck
+              drvc    si
+              waitx   wo
+              drvh    sck
+              waitx   wo
+.bit
+              ret
+.done
+  end

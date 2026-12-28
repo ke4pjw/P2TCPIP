@@ -1,0 +1,583 @@
+{Spin2_v55}
+'' =================================================================================================
+''  eth_wiznet.spin2 - raw Ethernet frame driver for WIZnet chips: W6100 and W5500 over SPI, W6300 over quad SPI
+''
+''  * The chip's own TCP/IP is not used: socket 0 runs in raw mode (MACRAW) and passes whole frames.
+''  * Everything about the chip happens in a cog of its own, which start() creates.  The other methods only
+''    exchange frames with that cog through buffers in hub RAM.
+''  * The chip has no MAC address of its own: the program must call net.setMac() before net.start().
+''  * Give driver() to the stack's start().  A program itself only needs setPins() for a W6100
+''    or W5500, or setQuadPins() for a W6300, and driver().
+''  * The chip does not tell when it has lost frames because its memory was full, so stats() cannot either.
+''
+''  Written from the data sheets W6100 V1.0.5 and W6300 V1.0.2.
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+
+CON
+
+  { method table for the stack: keep in step with p2_tcpip.spin2 }
+  DRV_VERSION = $4554_4801              ' "ETH", version 1
+  #0, D_VERSION, D_MAXFRAME, D_GETMAC, D_START, D_RXFRAME, D_RXDONE, D_TX, D_LINKUP, D_STATS, D_LONGS
+
+  MAX_FRAME = 1514                      ' largest frame tx() can send, without CRC
+  MAX_IN    = 1518                      ' largest frame we accept
+  NORMAL_SCK = 22_000_000               ' Hz, see setSpeed().  At 300 MHz this gives 21.4 MHz; 25 MHz also worked
+  NORMAL_QUAD = 25_000_000              ' the same for quad SPI
+  MAX_SCK   = 70_000_000                ' Hz, from the data sheet.  The code itself reaches clkfreq / 12
+  RX_BUFS   = 4                         ' frames in hub RAM on their way to the stack, MUST be a power of 2
+  TX_BUFS   = 4                         ' frames in hub RAM on their way to the chip, MUST be a power of 2
+  BUF_SIZE  = 1536                      ' bytes for each of them
+  STACK     = 128                       ' longs for the driver's cog
+
+  { blocks }
+  B_COMMON  = 0
+  B_SOCKET  = 1                         ' registers of socket 0; add 4 for each further socket
+  B_TX      = 2
+  B_RX      = 3
+
+  { chip identification: what CIDR and CIDR2 say, or our own number and VERSIONR }
+  ID_W6100  = $6100_10
+  ID_W6300  = $6100_11
+  ID_W5500  = $5500_04
+
+  { registers in B_COMMON of the W6100 and W6300 }
+  CIDR      = $0000                     ' chip identification, 2 bytes
+  CIDR2     = $0004
+  PHYSR     = $3000                     ' bit 0 = link
+  NET4MR    = $4000
+  NET6MR    = $4004
+  SHAR      = $4120                     ' our MAC address
+  NETLCKR   = $41F5
+
+  { registers in B_COMMON of the W5500 }
+  MR55      = $0000
+  SHAR55    = $0009
+  PHYCFGR   = $002E                     ' bit 0 = link
+  VERSIONR  = $0039
+
+  { registers in B_SOCKET, W6100 and W6300.  For the W5500 see regs55 }
+  S_MR      = $0000
+  S_CR      = $0010
+  S_IR      = $0020
+  S_IRCLR   = $0028
+  S_SR      = $0030
+  S_TX_BSR  = $0200
+  S_TX_WR   = $020C
+  S_RX_BSR  = $0220
+  S_RX_RSR  = $0224
+  S_RX_RD   = $0228
+
+  MACRAW    = $87                       ' raw frames; only for our MAC address, multicast and broadcast
+  MACRAW55  = $84                       ' the same for the W5500
+  C_OPEN    = $01
+  C_CLOSE   = $10
+  C_SEND    = $20
+  C_RECV    = $40
+  SENDOK    = $10
+  IS_MACRAW = $42
+
+  #1, CMD_START                         ' order for the driver's cog
+
+VAR
+
+  { shared: who writes it }
+  long  cog                             ' stack's side: cog + 1, 0 = none
+  long  request, answer, macPtr         ' stack's side gives an order in request; the driver's cog answers and clears it
+  long  rxPut, rxGet                    ' frames received: driver's cog; frames released: stack's side
+  long  txPut, txGet                    ' frames queued: stack's side; frames taken: driver's cog
+  long  rxLen[RX_BUFS], txLen[TX_BUFS]
+  long  link, cGood, cBad, working      ' driver's cog
+  long  chipNo                          ' driver's cog: chip identification
+  long  rxbuf[RX_BUFS * BUF_SIZE / 4]
+  long  txq[TX_BUFS * BUF_SIZE / 4]
+
+  { settings, made before start() }
+  long  pinCs, pinSck, pinSi, pinSo, pinRst, maxHz
+  long  quad                            ' pinSi is then the first of four data pins
+
+  { only for the driver's cog }
+  long  half                            ' SPI timing
+  long  slow                            ' quad SPI timing
+  long  nextRx, waiting                 ' position in the chip's receive memory, bytes that wait there
+  long  nextTx, sending, sentMs
+  long  linkMs
+  { this chip's registers, in the order of regs61 and regs55 }
+  long  rPhy, rCr, rIr, rIrClr, rSr, rTxBsr, rTxWr, rRxBsr, rRxRsr, rRxRd, vRaw
+  long  stk[STACK]
+
+DAT
+              alignl
+drvTable      long      0[D_LONGS]
+regs61        long      PHYSR, S_CR, S_IR, S_IRCLR, S_SR, S_TX_BSR, S_TX_WR, S_RX_BSR, S_RX_RSR, S_RX_RD, MACRAW
+regs55        long      PHYCFGR, $01, $02, $02, $03, $1F, $24, $1E, $26, $28, MACRAW55
+
+
+PUB setPins(cs, sck, mosi, miso, rst)
+'' Set the pins of a W6100 or W5500; rst = -1 if the chip's reset is not connected.  Call this before the stack's start().
+  pinCs  := cs
+  pinSck := sck
+  pinSi  := mosi
+  pinSo  := miso
+  pinRst := rst
+  quad   := false
+  maxHz  := NORMAL_SCK
+
+
+PUB setQuadPins(cs, sck, d0, rst)
+'' Set the pins of a W6300.  d0 is the first of four data pins in a row and MUST be a multiple of 4.
+'' rst = -1 if the chip's reset is not connected.  Call this before the stack's start().
+  pinCs  := cs
+  pinSck := sck
+  pinSi  := d0
+  pinRst := rst
+  quad   := true
+  maxHz  := NORMAL_QUAD
+
+
+PUB setSpeed(hz)
+'' Use another SPI clock.  Call it after setPins(), before the stack's start().
+  maxHz := 10_000 #> hz <# MAX_SCK
+
+
+PUB driver() : p
+'' Address of the method table for the stack's start()
+  drvTable[D_VERSION]  := DRV_VERSION
+  drvTable[D_MAXFRAME] := MAX_FRAME
+  drvTable[D_GETMAC]   := @getMac
+  drvTable[D_START]    := @start
+  drvTable[D_RXFRAME]  := @rxFrame
+  drvTable[D_RXDONE]   := @rxDone
+  drvTable[D_TX]       := @tx
+  drvTable[D_LINKUP]   := @linkUp
+  drvTable[D_STATS]    := @stats
+  return @drvTable
+
+
+PUB getMac(pMac) : ok
+'' The chip has no MAC address of its own, so this is always false
+  return false
+
+
+PUB start(pMac) : ok
+'' Start the chip.  pMac points to 6 bytes.  False if no chip answers or no cog is free.
+  if working                            ' started before: begin again
+    stop()
+  ifnot cog
+    request := 0
+    cog := cogspin(NEWCOG, run(), @stk) + 1
+    ifnot cog
+      return false
+  macPtr  := pMac
+  request := CMD_START
+  repeat while request
+  ifnot ok := answer
+    stop()
+
+
+PUB stop()
+  if cog
+    cogstop(cog - 1)
+    cog := 0
+  working := false
+
+
+PUB chipId() : id
+'' What the chip said about itself: ID_W6100, ID_W6300 or ID_W5500.  Also after a start() that failed.
+  return chipNo
+
+
+PUB rxFrame() : p, len | i
+'' Oldest received frame, without CRC.  len = 0 if there is none.  Call rxDone() to release it.
+  if rxPut <> rxGet
+    i   := rxGet & (RX_BUFS - 1)
+    p   := @rxbuf + i * BUF_SIZE
+    len := rxLen[i]
+
+
+PUB rxDone()
+  rxGet++
+
+
+PUB tx(p, len) | i, t
+'' Queue one frame, 14 .. MAX_FRAME bytes without CRC.  Returns when p can be used again.  Waits only when all
+'' transmit buffers are full.  The chip pads short frames.
+  ifnot link
+    return                              ' nobody would hear it
+  t := getms()
+  repeat while txPut - txGet >= TX_BUFS
+    if getms() - t > 100                ' far longer than the driver's cog can take: it has stopped
+      return
+  i   := txPut & (TX_BUFS - 1)
+  len <#= MAX_FRAME
+  bytemove(@txq + i * BUF_SIZE, p, len)
+  txLen[i] := len
+  txPut++                               ' last: the driver's cog now takes it
+
+
+PUB linkUp() : up
+  return link
+
+
+PUB stats() : good, bad, full
+'' full is always 0: the chip does not tell
+  return cGood, cBad, 0
+
+
+' ======================================================================================== driver's cog ==
+' Only this cog touches the pins.  Everything below runs in it.
+
+PRI run()
+  repeat
+    if request == CMD_START
+      answer  := setUp(macPtr)
+      working := answer
+      request := 0                      ' last: the other side now goes on
+      if working
+        repeat
+          work()
+
+
+PRI setUp(pMac) : ok | i, kb
+  ifnot reset()
+    return false
+  if chipNo == ID_W5500
+    longmove(@rPhy, @regs55, 11)
+    exchange(B_COMMON, SHAR55, pMac, 6, false)
+    writeReg(B_COMMON, MR55, $10)       ' the chip must not answer ping by itself
+  else
+    longmove(@rPhy, @regs61, 11)
+    writeReg(B_COMMON, NETLCKR, $3A)    ' unlock the network settings
+    exchange(B_COMMON, SHAR, pMac, 6, false)
+    writeReg(B_COMMON, NET4MR, $0B)     ' the chip must not answer anything by itself
+    writeReg(B_COMMON, NET6MR, $0B)
+    writeReg(B_COMMON, NETLCKR, $C5)
+  repeat i from 7 to 1                  ' all memory for socket 0
+    writeReg(B_SOCKET + 4 * i, rTxBsr, 0)
+    writeReg(B_SOCKET + 4 * i, rRxBsr, 0)
+  kb := 16
+  if quad
+    kb := 32
+  writeReg(B_SOCKET, rTxBsr, kb)
+  writeReg(B_SOCKET, rRxBsr, kb)
+  cGood := cBad := 0
+  rxPut := rxGet := txPut := txGet := 0
+  link  := false
+  linkMs := getms()
+  return open()
+
+
+PRI reset() : ok | t, id
+' Reset the chip and see whether it is one that we know
+  pinh(pinCs)
+  pinl(pinSck)                          ' on some boards this pin also selects SPI during the reset
+  if quad
+    pinf(pinSi addpins 3)
+    id := ID_W6300
+  else
+    pinl(pinSi)
+    pinf(pinSo)
+    id := ID_W6100
+  half := (clkfreq + 2 * maxHz - 1) / (2 * maxHz) #> 6  ' clocks for half an SPI clock, rounded up
+  slow := (clkfreq + maxHz - 1) / maxHz - 12 #> 0       ' clocks added to each quad SPI clock
+  if pinRst >= 0
+    pinl(pinRst)
+    waitms(1)
+    pinh(pinRst)
+    waitms(65)                          ' at least 60.3
+  t := getms()
+  repeat
+    chipNo := readReg2(B_COMMON, CIDR) << 8 | readReg(B_COMMON, CIDR2)
+    if chipNo == id
+      return true
+    ifnot quad
+      if readReg(B_COMMON, VERSIONR) == $04
+        chipNo := ID_W5500
+        return true
+  until getms() - t > 200
+
+
+PRI open() : ok
+' Open socket 0 for raw frames, with empty memory
+  socketDo(C_CLOSE)
+  writeReg(B_SOCKET, rIrClr, $FF)
+  writeReg(B_SOCKET, S_MR, vRaw)
+  socketDo(C_OPEN)
+  nextRx  := readReg2(B_SOCKET, rRxRd)
+  nextTx  := readReg2(B_SOCKET, rTxWr)
+  waiting := 0
+  sending := false
+  return readReg(B_SOCKET, rSr) == IS_MACRAW
+
+
+PRI work()
+' One pass: at most one frame in each direction, so that neither holds up the other
+  if getms() - linkMs >= 20
+    linkMs := getms()
+    link   := (readReg(B_COMMON, rPhy) & 1) <> 0
+  if rxPut - rxGet < RX_BUFS
+    if waiting == 0
+      waiting := received()
+    if waiting
+      receive()
+  if txPut <> txGet
+    transmit()
+
+
+PRI received() : n | again
+' Bytes in the chip's receive memory.  The chip may change the number while we read it.
+  n := readReg2(B_SOCKET, rRxRsr)
+  if n
+    repeat while (again := readReg2(B_SOCKET, rRxRsr)) <> n
+      n := again
+
+
+PRI receive() | h, n, i
+' Copy the oldest frame from the chip to hub RAM.  In front of it are two bytes with its length.
+  h := 0
+  exchange(B_RX, nextRx, @h, 2, true)
+  h := endianw(h)
+  n := h - 2                            ' the length counts itself
+  if n < 14 || n > MAX_IN || h > waiting
+    cBad++                              ' we have lost our place: begin again with empty memory
+    open()
+    return
+  i := rxPut & (RX_BUFS - 1)
+  exchange(B_RX, nextRx + 2, @rxbuf + i * BUF_SIZE, n, true)
+  rxLen[i] := n
+  cGood++
+  rxPut++                               ' last: the stack now sees it
+  nextRx  := (nextRx + h) & $FFFF
+  waiting -= h
+  if waiting == 0                       ' tell the chip that its memory is free again
+    writeReg2(B_SOCKET, rRxRd, nextRx)
+    socketDo(C_RECV)
+
+
+PRI transmit() | i, n
+' Copy the oldest queued frame to the chip and let the chip send it
+  i := txGet & (TX_BUFS - 1)
+  n := txLen[i]
+  ifnot link
+    txGet++                             ' nobody would hear it
+    return
+  exchange(B_TX, nextTx, @txq + i * BUF_SIZE, n, false)      ' the frame before may still be going out
+  txGet++                               ' its room in hub RAM is free again
+  ifnot sent()
+    cBad++                              ' the transmitter hangs
+    open()
+    return
+  nextTx := (nextTx + n) & $FFFF
+  writeReg2(B_SOCKET, rTxWr, nextTx)
+  socketDo(C_SEND)
+  sending := true
+  sentMs  := getms()
+
+
+PRI sent() : ok
+' Wait until the frame before has left.  False if that takes longer than any frame can.
+  ifnot sending
+    return true
+  repeat until readReg(B_SOCKET, rIr) & SENDOK
+    if getms() - sentMs > 20
+      return false
+  writeReg(B_SOCKET, rIrClr, SENDOK)
+  sending := false
+  return true
+
+
+PRI socketDo(c) | t
+' The chip clears the command register when it has taken the command
+  writeReg(B_SOCKET, rCr, c)
+  t := getms()
+  repeat while readReg(B_SOCKET, rCr)
+    if getms() - t > 20
+      quit
+
+
+PRI readReg(block, r) : v
+  v := 0
+  exchange(block, r, @v, 1, true)
+
+
+PRI readReg2(block, r) : v
+  v := 0
+  exchange(block, r, @v, 2, true)
+  return endianw(v)
+
+
+PRI writeReg(block, r, v)
+  exchange(block, r, @v, 1, false)
+
+
+PRI writeReg2(block, r, v)
+  v := endianw(v)
+  exchange(block, r, @v, 2, false)
+
+
+PRI exchange(block, adr, p, n, reading)
+' Move n bytes (1 or more) between p and the chip's memory or registers.  adr counts on by itself in the chip.
+  adr &= $FFFF
+  if quad                               ' command, address, 8 bits that mean nothing
+    xferQuad(($80 | block | !reading & $20) << 24 | adr << 8, p, n, reading)
+  else                                  ' address, high byte first, then the command
+    xfer(adr >> 8 | (adr & $FF) << 8 | (block << 3 | !reading & 4) << 16, 3, p, n, reading)
+
+
+PRI xfer(cmd, nc, p, n, reading) | cs, sck, si, so, wo, wi, wh, gap, d
+' One SPI exchange: nc bytes from cmd, low byte first; then n bytes to p (reading) or from p.
+' Mode 0: SCK rests low, both sides change data after it falls.  We read as late as possible, just when SCK falls
+' again, because the chip's answer takes a good part of a bit time to get here.
+  cs  := pinCs
+  sck := pinSck
+  si  := pinSi
+  so  := pinSo
+  wo  := half - 6                       ' waits that make each half of SCK "half" clocks long
+  wi  := half - 8 #> 0
+  wh  := 2 * half - 12 - wi
+  gap := clkfreq / 25_000_000           ' over 30 ns before the first and after the last SCK
+  org
+              cmp     reading, #0       wz
+        if_z  rdfast  #0, p
+        if_nz wrfast  #0, p
+              drvl    cs
+              waitx   gap
+.cmd          mov     d, cmd
+              shr     cmd, #8
+              call    #.out
+              djnz    nc, #.cmd
+              tjz     n, #.end
+              cmp     reading, #0       wz
+        if_z  jmp     #.write
+              drvl    sck                       ' the chip now puts out the first bit
+              waitx   gap
+              jmp     #.read
+
+.write        rfbyte  d
+              call    #.out
+              djnz    n, #.write
+              jmp     #.end
+
+.read         rep     @.in, #8
+              drvh    sck
+              waitx   wh
+              drvl    sck
+              testp   so                wc      ' still the level from before SCK fell
+              rcl     d, #1
+              waitx   wi
+.in
+              wfbyte  d
+              djnz    n, #.read
+              rdfast  #0, p                     ' wait until all of it is in hub RAM
+
+.end          drvl    sck
+              waitx   gap
+              drvh    cs
+              waitx   gap
+              jmp     #.done
+
+.out          shl     d, #24
+              rep     @.bit, #8
+              shl     d, #1             wc
+              drvl    sck
+              drvc    si
+              waitx   wo
+              drvh    sck
+              waitx   wo
+.bit
+              ret
+.done
+  end
+
+
+PRI xferQuad(cmd, p, n, reading) | cs, sck, d0, qs, nib, wl, gap, d
+' One quad SPI exchange: 8 bits of cmd on one line, the other 24 on four lines, high bit first; then n bytes to p
+' (reading) or from p.  A clock takes 12 + wl of ours.  Reading is late here too: just after SCK falls again.
+  cs  := pinCs
+  sck := pinSck
+  d0  := pinSi
+  qs  := d0 addpins 3
+  nib := d0 >> 2                        ' number of the nibble in OUTA/OUTB and INA/INB
+  wl  := slow
+  gap := clkfreq / 25_000_000           ' over 30 ns before the first and after the last SCK
+  org
+              cmp     reading, #0       wz
+        if_z  rdfast  #0, p
+        if_nz wrfast  #0, p
+              drvl    qs
+              drvl    cs
+              waitx   gap
+
+              rep     @.ins, #8                 ' command
+              rol     cmd, #1           wc
+              drvl    sck
+              drvc    d0
+              waitx   wl
+              drvh    sck
+              waitx   #2
+.ins
+              rep     @.adr, #4                 ' address
+              rol     cmd, #4
+              altsn   nib, #outa
+              setnib  cmd
+              drvl    sck
+              waitx   wl
+              drvh    sck
+.adr
+              waitx   #2
+              drvl    sck                       ' two clocks that mean nothing
+        if_nz fltl    qs
+        if_z  drvl    qs
+              waitx   wl
+              drvh    sck
+              waitx   #2
+              drvl    sck
+              waitx   #2
+              waitx   wl
+              drvh    sck
+              waitx   #2
+        if_nz jmp     #.read
+
+              rep     @.wr, n
+              rfbyte  d
+              ror     d, #4                     ' high nibble first
+              altsn   nib, #outa
+              setnib  d
+              drvl    sck
+              waitx   wl
+              drvh    sck
+              rol     d, #4
+              altsn   nib, #outa
+              setnib  d
+              drvl    sck
+              waitx   wl
+              drvh    sck
+.wr
+              waitx   #2
+              drvl    sck
+              jmp     #.end
+
+.read         drvl    sck                       ' the chip now puts out the first nibble
+              waitx   gap
+              rep     @.rd, n
+              drvh    sck
+              waitx   #0
+              drvl    sck
+              altgn   nib, #ina
+              rolnib  d                         ' still the level from before SCK fell
+              waitx   wl
+              drvh    sck
+              waitx   #0
+              drvl    sck
+              altgn   nib, #ina
+              rolnib  d
+              wfbyte  d
+              waitx   wl
+.rd
+              rdfast  #0, p                     ' wait until all of it is in hub RAM
+
+.end          waitx   gap
+              drvh    cs
+              fltl    qs
+              waitx   gap
+  end

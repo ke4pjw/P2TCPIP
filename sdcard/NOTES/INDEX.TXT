@@ -1,0 +1,12 @@
+Notes on this demo site
+=======================
+
+Copy everything in this folder to the top folder of an SD card (FAT32).
+
+This text is INDEX.TXT in the folder NOTES. For an address that ends in a
+slash, the server looks for INDEX.HTM, then INDEX.P2P, then INDEX.TXT.
+
+File names have at most 8 characters, a dot, and 3 more.
+Capitals and small letters are the same.
+
+The pages for errors are in the folder ERRORS: 400, 404, 405, 414 and 500.

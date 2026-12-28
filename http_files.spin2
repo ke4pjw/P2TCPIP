@@ -1,0 +1,602 @@
+{Spin2_v55}
+'' =================================================================================================
+''  http_files.spin2 - web server for the files on an SD card.  Several tasks in one cog, one per connection.
+''
+''     net.start(...)                                     ' the network first
+''     web.addString(@"HOSTNAME", @hostName)              ' <%=@HOSTNAME%> in a .P2P file becomes this text
+''     web.addNumber(@"UPTIME", @seconds)                 ' the same for a long
+''     web.start(80, SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+''     repeat
+''       tasknext()                                       ' the servers run while your program does this
+''
+''  * Files are sent as they are, with the type that belongs to their extension.  See mimeTypes.
+''  * In .P2P files, <%=@NAME%> is replaced by the present value of NAME.  Unknown names stay as they are.
+''  * For a folder: INDEX.HTM, INDEX.P2P or INDEX.TXT, whichever is found first.
+''  * Names on the card must be 8.3 names, because the SD driver knows no others.  As an exception, INDEX.HTML or
+''    DATA.JSON is found by the short name that a PC gives it (INDEX~1.HTM): at most 6 characters before the dot.
+''  * Error pages: /ERRORS/404.HTM or 404.P2P is sent when a file is not found; the same for 400, 405, 414 and 500.
+''    If the card has none, and for 503 (no card), the server sends a line of its own.  Links and pictures in these
+''    pages must begin with a slash, because they appear in place of any address.
+''  * Only GET and HEAD.  Nothing is ever written to the card.
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+
+#pragma exportdef SD_INCLUDE_ASYNC      ' SD driver: read in the background, so that other tasks can run
+
+CON
+  WEB_TASKS  = 6                        ' connections served at the same time.  The SD driver has 6 file handles
+  FIRST_TASK = 16                       ' our tasks are FIRST_TASK .. FIRST_TASK + WEB_TASKS - 1
+  STACK      = 256                      ' longs per task
+  MAX_NAMES  = 32                       ' for addString() and addNumber()
+
+  LINE_MAX   = 512                      ' longest request line, and longest value that is put into a page
+  PATH_MAX   = 128
+  BUF_MAX    = 4096                     ' file data
+  TAG_MAX    = 64                       ' longest <%=@NAME%>
+  CACHE_S    = 3600                     ' seconds that a browser may keep pictures, styles and scripts
+  IDLE_MS    = 5000                     ' give up when the browser sends nothing for so long
+  STALL_MS   = 15_000                   ' ... or takes nothing
+  MAX_HEADS  = 100                      ' lines in a request
+
+  E_PORT     = -200                     ' start(): the stack has no room for another listening port
+
+  { kinds of value }
+  #0, V_STRING, V_NUMBER
+
+  { one for each task, found by its TASKID() }
+  STRUCT web_t(LONG sock, LONG fh, LONG head, LONG failed, ...
+               BYTE line[LINE_MAX], BYTE path[PATH_MAX], BYTE buf[BUF_MAX])
+
+OBJ
+  net : "p2_tcpip"                      ' write this path exactly as in the program that uses this file
+  sd  : "micro_sd_fat32_fs"             ' Stephen M Moraco, Iron Sheep Productions
+  str : "jm_strings"                    ' Jon McPhalen
+  num : "jm_nstr"                       ' Jon McPhalen
+
+VAR
+  web_t ctx[WEB_TASKS]
+  long  stk[WEB_TASKS * STACK]
+  long  names[MAX_NAMES], values[MAX_NAMES], kinds[MAX_NAMES], nNames
+  long  pinCs, pinMosi, pinMiso, pinSck
+  long  cardOk, cardBusy                ' a cog can have one read under way, so the tasks take turns
+  long  nOpen, nHits
+
+
+' ==================================================================================== for the program ==
+
+PUB start(port, cs, mosi, miso, sck) : r | i
+'' Mount the card and start the server tasks in this cog.  Returns 0, or an error (< 0).
+'' Without a card the server runs all the same and says so; see checkCard().
+  pinCs   := cs
+  pinMosi := mosi
+  pinMiso := miso
+  pinSck  := sck
+  r := mountCard()
+  ifnot net.tcpListen(port)
+    return E_PORT
+  repeat i from 0 to WEB_TASKS - 1
+    taskspin(FIRST_TASK + i, webTask(port), @stk[i * STACK])
+
+
+PUB addString(pName, pText) : ok
+'' <%=@NAME%> becomes the text at pText, as it is at that moment.  False if there are MAX_NAMES names already.
+'' The text goes into the page unchanged, so write &lt; for < if it is not meant as HTML.
+  return addName(pName, pText, V_STRING)
+
+
+PUB addNumber(pName, pLong) : ok
+'' <%=@NAME%> becomes the value of the long at pLong, as a decimal number
+  return addName(pName, pLong, V_NUMBER)
+
+
+PUB checkCard() : r
+'' Try to mount the card again if there was none, or if it has failed.  Returns 0 if all is well.
+'' Call it every few seconds; without a card the tasks stand still while it tries.
+  if cardOk
+    return 0
+  if cardBusy || nOpen
+    return sd.E_NOT_MOUNTED             ' somebody still uses it: next time
+  sd.unmount()
+  return mountCard()
+
+
+PUB hits() : n
+'' Files sent since the start
+  return nHits
+
+
+' ============================================================================================= tasks ==
+
+PRI webTask(port) | ^web_t c, code
+  [c] := @ctx[taskid() - FIRST_TASK]
+  repeat
+    c.sock := net.tcpAccept(port, net.FOREVER)
+    if c.sock >= 0
+      c.fh     := -1
+      c.failed := false
+      code := readRequest([c])
+      if code == 200
+        code := openFile([c])
+      if code == 200
+        nHits++
+      debug("web ", udec_(taskid()), " ", udec_(code), " ", zstr_(@c.path))
+      if code == 200 || errorPage([c], code)
+        if isTemplate([c])
+          sendTemplate([c], code)
+        else
+          sendFile([c], code)
+      elseif code
+        sendError([c], code)
+      closeFile([c])
+      if c.failed
+        net.tcpAbort(c.sock)            ' so that the browser knows that it has not got everything
+      else
+        net.tcpClose(c.sock)
+
+
+PRI readRequest(^web_t c) : code | n, first, last, i
+' Read the request.  Returns 200 and the path, another HTTP status, or 0 if there is nobody to answer.
+  c.path[0] := 0
+  if net.tcpRecvLine(c.sock, @c.line, LINE_MAX, IDLE_MS) <= 0
+    return 0
+  code   := 200
+  c.head := false
+  if str.strncmp(@c.line, @"GET ", 4) == 0
+    first := 4
+  elseif str.strncmp(@c.line, @"HEAD ", 5) == 0
+    first  := 5
+    c.head := true
+  else
+    code := 405
+  if code == 200
+    last := str.instr(@c.line, @" HTTP/")
+    if last <= first
+      code := strsize(@c.line) >= LINE_MAX - 1 ? 414 : 400
+    elseif last - first > PATH_MAX - 16                 ' leaves room for a default document
+      if (i := str.first(@c.line, "?")) < 0 || i - first > PATH_MAX - 16
+        code := 414
+      else
+        last := i                       ' only what follows the name is long
+  if code == 200
+    str.mid(@c.path, @c.line, first, last - first)
+    ifnot cleanPath(@c.path)
+      code := 400
+      c.path[0] := 0
+  repeat MAX_HEADS                      ' the rest of the request does not matter to us
+    n := net.tcpRecvLine(c.sock, @c.line, LINE_MAX, IDLE_MS)
+    if n < 0
+      return 0
+    if n == 0
+      return code
+  return 400
+
+
+PRI cleanPath(p) : ok | from, to, ch, a, b
+' Cut off ?..., turn %20 and the like into characters, and refuse everything that has no place in a path
+  if byte[p] <> "/"
+    return false
+  from := to := p
+  repeat
+    ch := byte[from++]
+    if ch == 0 || ch == "?" || ch == "#"
+      quit
+    if ch == "%"
+      a := lookdownz(str.upper(byte[from]) : "0".."9", "A".."F")
+      if a > 15
+        return false
+      b := lookdownz(str.upper(byte[from + 1]) : "0".."9", "A".."F")
+      if b > 15
+        return false
+      ch := a << 4 | b
+      from += 2
+    if ch < " " || ch > "~" || ch == "\" || ch == ":" || ch == "*" || ch == "?"
+      return false
+    byte[to++] := ch
+  byte[to] := 0
+  return str.instr(p, @"..") < 0 && str.instr(p, @"//") < 0
+
+
+' ========================================================================================= the card ==
+
+PRI mountCard() : r
+  r := sd.mount(pinCs, pinMosi, pinMiso, pinSck)
+  cardOk := r == sd.SUCCESS
+  if r < 0
+    debug("SD card: error ", sdec_(r))
+
+
+PRI takeCard()
+' Nothing else may call the SD driver from this cog while a read is under way
+  repeat while cardBusy
+    tasknext()
+  cardBusy := true
+
+
+PRI openFile(^web_t c) : code | r, n, i
+' Open the file that c.path names.  Returns an HTTP status.
+  ifnot cardOk
+    return 503
+  takeCard()
+  n := strsize(@c.path)
+  if c.path[n - 1] == "/"
+    repeat i from 0 to DEFAULTS - 1
+      str.append_str(@c.path, str.str_pntr(i, @defaultDocs))
+      r := sd.openFileRead(@c.path)
+      if r <> sd.E_FILE_NOT_FOUND
+        quit
+      c.path[n] := 0
+  else
+    r := sd.openFileRead(@c.path)
+    if r == sd.E_FILE_NOT_FOUND
+      if shortName(@c.path, @c.line)
+        r := sd.openFileRead(@c.line)
+  cardBusy := false
+
+  if r >= 0
+    c.fh := r
+    nOpen++
+    return 200
+  case r
+    sd.E_FILE_NOT_FOUND, sd.E_NOT_A_DIR, sd.E_INVALID_PARAM:
+      return 404
+    sd.E_NOT_A_FILE:
+      return 301                        ' a folder: the address must end with a slash
+    -24..-1:                            ' not this file but the card: see checkCard()
+      cardOk := false
+      return 503
+  return 500
+
+
+PRI errorPage(^web_t c, code) : ok
+' Open the page for this error.  False if the card has none.
+  if code < 400 || code == 503
+    return false
+  str.left(@c.path, @"/ERRORS/", PATH_MAX - 1)
+  str.append_str(@c.path, num.dec(code, 0))
+  str.append_str(@c.path, @".HTM")
+  if openFile([c]) == 200
+    return true
+  str.left(@c.path + strsize(@c.path) - 3, @"P2P", 3)
+  return openFile([c]) == 200
+
+
+PRI readFile(^web_t c, p, n) : r
+' Read up to n bytes.  Other tasks run in the meantime.  Returns 0 at the end of the file, or an error (< 0).
+  takeCard()
+  r := sd.startReadHandle(c.fh, p, n)
+  if r >= 0
+    repeat until sd.isComplete()
+      tasknext()
+    r := sd.getResult()
+  if r >= 0 && r < n
+    if sd.handleError(c.fh) < 0         ' a short count can also be a card that failed half way
+      r := sd.E_IO_ERROR
+  cardBusy := false
+  if r < 0
+    cardOk := false
+
+
+PRI closeFile(^web_t c)
+  if c.fh >= 0
+    takeCard()
+    sd.closeFileHandle(c.fh)
+    cardBusy := false
+    c.fh := -1
+    nOpen--
+
+
+PRI shortName(pLong, pShort) : ok | slash, dot, i
+' /docs/index.html -> /docs/INDEX~1.HTM, the name that a PC makes for it if no other name is like it
+  slash := str.last(pLong, "/") #> 0    ' (last() does not see the first character)
+  dot   := str.last(pLong, ".")
+  if dot <= slash + 1 || dot - slash > 7 || strsize(pLong) - dot < 5
+    return false
+  bytemove(pShort, pLong, dot)
+  byte[pShort][dot] := 0
+  str.append_str(pShort, @"~1.")
+  i := strsize(pShort)
+  bytemove(pShort + i, pLong + dot + 1, 3)
+  byte[pShort][i + 3] := 0
+  return true
+
+
+' =========================================================================================== answers ==
+
+PRI sendFile(^web_t c, code) | size, n
+  takeCard()
+  size := sd.fileSizeHandle(c.fh)
+  cardBusy := false
+  startHeader([c], code)
+  add([c], @\"Content-Length: ")
+  add([c], num.usdec(size, 0))
+  add([c], @\"\r\nContent-Type: ")
+  add([c], mimeType([c]))
+  if code <> 200
+    add([c], @\"\r\nCache-Control: no-store")
+  elseif mayCache([c])
+    add([c], @\"\r\nCache-Control: max-age=")
+    add([c], num.dec(CACHE_S, 0))
+  endHeader([c])
+  if c.head
+    return
+  repeat until c.failed
+    n := readFile([c], @c.buf, BUF_MAX)
+    if n < 0
+      c.failed := true
+    if n <= 0
+      quit
+    sendBytes([c], @c.buf, n)
+    size -= n
+  if size
+    c.failed := true
+
+
+PRI sendError(^web_t c, code)
+  startHeader([c], code)
+  if code == 301
+    add([c], @\"Location: ")
+    add([c], @c.path)
+    add([c], @\"/\r\n")
+  add([c], @\"Cache-Control: no-store\r\nContent-Type: text/html")
+  endHeader([c])
+  if c.head
+    return
+  c.buf[0] := 0
+  add([c], @"<!DOCTYPE html><html><body><h1>")
+  add([c], num.dec(code, 0))
+  add([c], @" ")
+  add([c], reason(code))
+  add([c], @"</h1></body></html>")
+  sendBytes([c], @c.buf, strsize(@c.buf))
+
+
+PRI startHeader(^web_t c, code)
+  c.buf[0] := 0
+  add([c], @"HTTP/1.1 ")
+  add([c], num.dec(code, 0))
+  add([c], @" ")
+  add([c], reason(code))
+  add([c], @\"\r\nConnection: close\r\n")
+  if code == 405
+    add([c], @\"Allow: GET, HEAD\r\n")
+
+
+PRI endHeader(^web_t c)
+  add([c], @\"\r\n\r\n")
+  sendBytes([c], @c.buf, strsize(@c.buf))
+
+
+PRI add(^web_t c, pText)
+' Add to the text in the buffer.  Only for our own short texts.
+  str.append_str(@c.buf, pText)
+
+
+PRI reason(code) : p
+  case code
+    200: return @"OK"
+    301: return @"Moved Permanently"
+    400: return @"Bad Request"
+    404: return @"Not Found"
+    405: return @"Method Not Allowed"
+    414: return @"URI Too Long"
+    503: return @"No SD Card"
+  return @"Internal Server Error"
+
+
+PRI sendBytes(^web_t c, p, n) | k, unsent, t
+' Send n bytes.  Sets c.failed if the connection ends, or if the browser takes nothing for STALL_MS.
+  repeat while n > 0 && not c.failed
+    k      := n <# 1024
+    unsent := net.tcpUnsent(c.sock)
+    t      := getms()
+    repeat while net.TCP_TXBUF - net.tcpUnsent(c.sock) < k
+      if net.tcpUnsent(c.sock) <> unsent
+        unsent := net.tcpUnsent(c.sock)
+        t      := getms()
+      if not net.tcpConnected(c.sock) || getms() - t > STALL_MS
+        c.failed := true
+        return
+      tasknext()
+    if net.tcpSend(c.sock, p, k) < 0
+      c.failed := true
+    p += k
+    n -= k
+    tasknext()
+
+
+' ======================================================================================= .P2P files ==
+
+PRI isTemplate(^web_t c) : yes
+  return str.nc_strcomp(extension([c]), @"p2p")
+
+
+PRI sendTemplate(^web_t c, code) | n, have, i, k, last
+' Send a file, and put in the values.  A tag may lie across two reads, so what could be the start of one is kept.
+  startHeader([c], code)
+  add([c], @\"Cache-Control: no-store\r\nContent-Type: text/html")
+  endHeader([c])
+  if c.head
+    return
+  have := 0
+  last := false
+  repeat until last || c.failed
+    n := readFile([c], @c.buf + have, BUF_MAX - have)
+    if n < 0
+      c.failed := true
+      return
+    last := n == 0
+    have += n
+    i := 0
+    repeat until c.failed
+      k := findTag(@c.buf + i, have - i)
+      if k < 0                          ' no more tags; the last 2 characters might begin one
+        k := last ? have - i : (have - i - 2) #> 0
+        sendBytes([c], @c.buf + i, k)
+        i += k
+        quit
+      sendBytes([c], @c.buf + i, k)
+      i += k
+      k := tagSize(@c.buf + i, have - i)
+      if k == 0
+        if not last && have - i < TAG_MAX
+          quit                          ' its end has not been read yet
+        k := 3                          ' it has none: ordinary text
+        sendBytes([c], @c.buf + i, k)
+      else
+        sendValue([c], @c.buf + i, k)
+      i += k
+    have -= i
+    bytemove(@c.buf, @c.buf + i, have)
+
+
+PRI findTag(p, n) : pos | a, b
+' Where the next <%= begins in n bytes, or -1
+  n -= 2                                ' so that a whole one is there
+  if n <= 0
+    return -1
+  org
+              rdfast  #0, p
+              mov     pos, #0
+.next         rfbyte  a
+              cmp     a, #"<"           wz
+        if_ne jmp     #.not
+              mov     b, p
+              add     b, pos
+              add     b, #1
+              rdword  b, b
+              cmp     b, ##"%" | "=" << 8       wz
+        if_e  jmp     #.done
+.not          add     pos, #1
+              djnz    n, #.next
+              neg     pos, #1
+.done
+  end
+
+
+PRI tagSize(p, n) : size | i
+' Size of the tag at p with its %>, or 0 if that is not among the n bytes or too far away
+  n <#= TAG_MAX
+  repeat i from 4 to n - 1
+    if byte[p][i] == ">"
+      if byte[p][i - 1] == "%"
+        return i + 1
+
+
+PRI sendValue(^web_t c, p, n) | name, i
+' p, n: the tag.  Copy the value first: the program may change it while we wait.
+  bytemove(@c.line, p + 3, n - 5)
+  c.line[n - 5] := 0
+  name := @c.line
+  repeat while byte[name] == " "
+    name++
+  str.rtrim(name)
+  if byte[name] == "@"
+    i := findName(name + 1)
+    if i >= 0
+      if kinds[i] == V_NUMBER
+        str.left(@c.line, num.dec(long[values[i]], 0), LINE_MAX - 1)
+      else
+        str.left(@c.line, values[i], LINE_MAX - 1)
+      sendBytes([c], @c.line, strsize(@c.line))
+      return
+  sendBytes([c], p, n)
+
+
+PRI addName(pName, pValue, kind) : ok
+  if nNames >= MAX_NAMES
+    return false
+  names[nNames]  := pName
+  values[nNames] := pValue
+  kinds[nNames]  := kind
+  nNames++
+  return true
+
+
+PRI findName(pName) : i
+  i := 0
+  repeat while i < nNames
+    if str.nc_strcomp(pName, names[i])
+      return i
+    i++
+  return -1
+
+
+' ====================================================================================== types of files ==
+
+PRI extension(^web_t c) : p | i
+' What follows the last dot in the name, or an empty text
+  i := str.last(@c.path, ".")
+  if i > (str.last(@c.path, "/") #> 0)  ' (last() does not see the first character)
+    return @c.path + i + 1
+  return @""
+
+
+PRI mimeType(^web_t c) : p | i
+  i := str.nc_str_index(extension([c]), @mimeTypes, MIME_TEXTS)
+  if i < 0
+    return @"application/octet-stream"  ' the browser offers to save it
+  return str.str_pntr(i + 1, @mimeTypes)
+
+
+PRI mayCache(^web_t c) : yes | p
+' Pages may change at any time; pictures, styles and scripts seldom do
+  p := mimeType([c])
+  return str.instr(p, @"image/") == 0 || str.instr(p, @"font/") == 0 || str.instr(p, @"/css") > 0 || str.instr(p, @"/javascript") > 0
+
+
+CON
+  DEFAULTS   = 3                        ' names in defaultDocs
+  MIME_TEXTS = 2 * 48                   ' texts in mimeTypes: count both columns
+
+DAT
+defaultDocs   byte      "INDEX.HTM", 0, "INDEX.P2P", 0, "INDEX.TXT", 0
+
+mimeTypes     byte      "htm", 0,   "text/html", 0
+              byte      "html", 0,  "text/html", 0
+              byte      "txt", 0,   "text/plain", 0
+              byte      "log", 0,   "text/plain", 0
+              byte      "ini", 0,   "text/plain", 0
+              byte      "md", 0,    "text/plain", 0
+              byte      "csv", 0,   "text/csv", 0
+              byte      "css", 0,   "text/css", 0
+              byte      "js", 0,    "text/javascript", 0
+              byte      "mjs", 0,   "text/javascript", 0
+              byte      "json", 0,  "application/json", 0
+              byte      "jsn", 0,   "application/json", 0
+              byte      "map", 0,   "application/json", 0
+              byte      "xml", 0,   "text/xml", 0
+              byte      "png", 0,   "image/png", 0
+              byte      "jpg", 0,   "image/jpeg", 0
+              byte      "jpeg", 0,  "image/jpeg", 0
+              byte      "jpe", 0,   "image/jpeg", 0
+              byte      "gif", 0,   "image/gif", 0
+              byte      "ico", 0,   "image/x-icon", 0
+              byte      "svg", 0,   "image/svg+xml", 0
+              byte      "bmp", 0,   "image/bmp", 0
+              byte      "webp", 0,  "image/webp", 0
+              byte      "avif", 0,  "image/avif", 0
+              byte      "tif", 0,   "image/tiff", 0
+              byte      "tiff", 0,  "image/tiff", 0
+              byte      "woff", 0,  "font/woff", 0
+              byte      "wof", 0,   "font/woff", 0
+              byte      "woff2", 0, "font/woff2", 0
+              byte      "ttf", 0,   "font/ttf", 0
+              byte      "otf", 0,   "font/otf", 0
+              byte      "mp3", 0,   "audio/mpeg", 0
+              byte      "wav", 0,   "audio/wav", 0
+              byte      "ogg", 0,   "audio/ogg", 0
+              byte      "m4a", 0,   "audio/mp4", 0
+              byte      "mp4", 0,   "video/mp4", 0
+              byte      "m4v", 0,   "video/mp4", 0
+              byte      "webm", 0,  "video/webm", 0
+              byte      "avi", 0,   "video/x-msvideo", 0
+              byte      "mov", 0,   "video/quicktime", 0
+              byte      "pdf", 0,   "application/pdf", 0
+              byte      "zip", 0,   "application/zip", 0
+              byte      "gz", 0,    "application/gzip", 0
+              byte      "rtf", 0,   "application/rtf", 0
+              byte      "doc", 0,   "application/msword", 0
+              byte      "xls", 0,   "application/vnd.ms-excel", 0
+              byte      "wasm", 0,  "application/wasm", 0
+              byte      "ics", 0,   "text/calendar", 0

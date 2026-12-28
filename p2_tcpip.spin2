@@ -1,0 +1,1731 @@
+{Spin2_v55}
+'' =================================================================================================
+''  p2_tcpip.spin2 - P2 Unified TCP/IP Stack: one small stack for several Ethernet chips
+''
+''  ARP, IPv4, ICMP echo, UDP and TCP (client and server, several sockets).
+''
+''  * The stack runs in a cog of its own.  To save that cog, call runAsTask() before start(): the stack is then
+''    one Spin2 task in the cog that calls start(), and that cog must keep calling TASKNEXT() or a waiting call.
+''  * The Ethernet driver may use one more cog.
+''  * The Ethernet chip is chosen by the program: it gives the driver's method table to start().
+''  * Every object that declares this one shares the same running stack.  Only the main program calls start().
+''  * At any moment, one reader and one writer per socket.  They may be different tasks or cogs.
+''    Different sockets need no care at all.  Close a socket only when nobody is using it any more.
+''  * Calls that have to wait (tcpAccept, tcpConnect, tcpSend, tcpRecv, udpRecv) run TASKNEXT() while
+''    they wait, so every connection can have its own plain, blocking-style task, or simply its own cog.
+''  * IP addresses are ordinary longs: 192.168.1.10 = $C0A8010A, see ip4().
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see end of file.
+'' =================================================================================================
+
+CON
+
+  { Sizes.  Change them here, NOT where you declare the object: an object declared with other values
+    becomes a second, separate stack.  The number of sockets is given to startSized(). }
+  TCP_RXBUF = 4096                      ' per connection, MUST be a power of 2
+  TCP_TXBUF = 4096                      ' per connection, MUST be a power of 2
+  UDP_RXBUF = 4096                      ' per socket, MUST be a power of 2
+  UDP_SENDQ = 4096                      ' UDP datagrams waiting to be sent, MUST be a power of 2
+  LISTENERS = 4                         ' TCP ports open for listening
+  ARP_SIZE  = 8
+  TASK_LONGS = 256                      ' stack for the network cog or task
+  SERVICES  = 4                         ' small background jobs in the network cog, see addService()
+  MAX_SOCKS = 64                        ' of each kind; only a check on the numbers given to startSized()
+
+  { results }
+  E_TIMEOUT = -1
+  E_CLOSED  = -2                        ' reset, refused or never open
+  E_NOSOCK  = -3                        ' no free socket
+  E_NOROUTE = -4                        ' no ARP answer / link down
+  E_SIZE    = -5
+  E_DRIVER  = -6                        ' wrong driver table, no MAC address, or the chip did not start
+  E_NOCOG   = -7                        ' no free cog, task or lock
+  E_MEMORY  = -8                        ' too little memory for this number of sockets
+  E_FULL    = -9                        ' UDP send queue is full: try again a little later
+  E_STATE   = -10                       ' start() has not succeeded yet, or was called a second time
+  E_NOADDR  = -11                       ' we have no IP address yet: see waitReady()
+
+  FOREVER   = -1                        ' timeout value: wait as long as it takes
+
+  { TCP states }
+  #0, CLOSED, SYN_SENT, SYN_RCVD, ESTAB, FIN_WAIT1, FIN_WAIT2, CLOSE_WAIT, CLOSING, LAST_ACK, TIME_WAIT
+
+  { requests to end a connection }
+  #1, END_CLOSE, END_ABORT
+
+  { protocol numbers }
+  ET_IP   = $0800
+  ET_ARP  = $0806
+  PR_ICMP = 1
+  PR_TCP  = 6
+  PR_UDP  = 17
+
+  F_FIN = $01
+  F_SYN = $02
+  F_RST = $04
+  F_PSH = $08
+  F_ACK = $10
+
+  { driver method table: keep in step with the drivers.  See DESIGN.md, Driver interface }
+  DRV_VERSION = $4554_4801              ' "ETH", version 1
+  #0, D_VERSION, D_MAXFRAME, D_GETMAC, D_START, D_RXFRAME, D_RXDONE, D_TX, D_LINKUP, D_STATS, D_LONGS
+
+  { service table, see addService() }
+  #0, S_PORT, S_PACKET, S_TICK, S_SEND, S_ADDRESS, S_SETADDR, S_LINK, S_MAC, S_LONGS
+  TICK_MS    = 100                      ' time between calls of a service's tick()
+  TTL        = 64                       ' normal time to live of what we send
+
+  ETH_MAX    = 1514                     ' largest Ethernet frame without CRC; drivers must receive it
+  RX_MSS     = 1460                     ' segment size we accept
+  RTO_FIRST  = 1000                     ' ms
+  RTO_MIN    = 200
+  RTO_MAX    = 16_000
+  TCP_TRIES  = 8
+  TIME_WAIT_MS = 2000
+  KEEP_SEC   = 30                       ' a connection that was silent for this long is asked whether it is still there
+  KEEP_TRIES = 6                        ' questions, 1, 1, 1, 4, 8, 16 s apart.  No answer to any of them: it is closed
+  KEEP_QUICK = 3                        ' after so many it is closed if the other machine does answer ARP
+  ARP_WAIT_MS  = 1000                   ' a datagram is dropped when its address is silent for this long
+
+  { wire formats.  Multi-byte fields are big-endian on the wire: use ENDIANW / ENDIANL }
+  STRUCT eth_t(BYTE dst[6], BYTE src[6], WORD kind)
+  STRUCT arp_t(WORD htype, WORD ptype, BYTE hlen, BYTE plen, WORD oper, BYTE sha[6], LONG spa, BYTE tha[6], LONG tpa)
+  STRUCT ip_t(BYTE vihl, BYTE tos, WORD len, WORD id, WORD frag, BYTE ttl, BYTE proto, WORD sum, LONG src, LONG dst)
+  STRUCT icmp_t(BYTE kind, BYTE code, WORD sum)
+  STRUCT udp_t(WORD sport, WORD dport, WORD len, WORD sum)
+  STRUCT tcp_t(WORD sport, WORD dport, LONG seq, LONG ack, BYTE off, BYTE flags, WORD wnd, WORD sum, WORD urg)
+
+  { stack state.  "Network" is the cog or task that runs poll(); "program" is any task or cog that uses a socket.
+    Each variable has ONE writer, given here, except where a socket changes hands:
+      - The program claims a free socket under the lock.
+      - The program sets a want... flag once; the network acts on it and clears it.
+      - The network gives a socket back with its LAST write: owned := false, or port := 0. }
+
+  ' known: when the address was last heard, or when we began to wait for its first answer
+  STRUCT arpent_t(LONG ip, LONG asked, LONG known, BYTE mac[6], BYTE used, BYTE valid)      ' network
+  STRUCT udprec_t(LONG ip, WORD port, WORD len)
+  STRUCT sendrec_t(LONG ip, WORD port, WORD sport, WORD len, WORD ttl)
+
+  ' program: port, handler, wantClose, rd      network: wr, dropped      fixed: pRing
+  STRUCT udpsock_t(LONG port, LONG handler, LONG wantClose, LONG wr, LONG rd, LONG dropped, LONG pRing)
+
+  ' program: owned .. cPort, txEnd, rxRd       network: all others       fixed: pRx, pTx
+  ' Sequence numbers wrap, so compare them by subtracting.
+  ' Send buffer: bytes sndUna .. txEnd are held until acknowledged.
+  ' resetTcb() clears everything from state to the end.
+  STRUCT tcb_t(LONG pRx, LONG pTx, LONG owned, LONG wantConn, LONG wantEnd, LONG cIp, LONG cPort, ...
+               LONG state, LONG rip, LONG rport, LONG lport, LONG err, ...
+               LONG iss, LONG sndUna, LONG sndNxt, LONG sndMax, LONG txEnd, LONG sndWnd, LONG mss, ...
+               LONG cwnd, LONG ssthresh, LONG dupAcks, LONG finQ, ...
+               LONG rcvNxt, LONG rxWr, LONG rxRd, LONG rxFin, LONG advWnd, LONG ackNow, ...
+               LONG rto, LONG srtt, LONG rttvar, LONG rttSeq, LONG rttMs, LONG rttOn, ...
+               LONG timerOn, LONG timerMs, LONG tries, LONG arpWait, LONG keepSec, LONG keepTries)
+
+  { memory for start(), in longs.  (Use >> 2 here: Spin Tools 0.57.3 makes sizeof(x) / 4 a float.) }
+  TXF_LONGS  = 1536 >> 2
+  ARP_LONGS  = ARP_SIZE * (sizeof(arpent_t) >> 2)
+  BASE_LONGS = TASK_LONGS + TXF_LONGS + ARP_LONGS + (UDP_SENDQ >> 2)
+  TCP_LONGS  = (sizeof(tcb_t) >> 2) + (TCP_RXBUF >> 2) + (TCP_TXBUF >> 2)     ' for each TCP socket
+  UDP_LONGS  = (sizeof(udpsock_t) >> 2) + (UDP_RXBUF >> 2)                    ' for each UDP socket
+  DEFAULT_TCP = 4
+  DEFAULT_UDP = 4
+  DEFAULT_LONGS = BASE_LONGS + DEFAULT_TCP * TCP_LONGS + DEFAULT_UDP * UDP_LONGS
+
+DAT
+' One copy for all objects that declare this one.  Do not use VAR in this file: every object would get its own.
+' The large buffers are in the memory given to start(), because DAT is part of the program image.
+              alignl
+running       long      0
+lockNo        long      -1                      ' protects claiming a socket or port, and the send queue
+nTcp          long      0
+nUdp          long      0
+pTcb          long      0                       ' tcb_t[nTcp]
+pUsock        long      0                       ' udpsock_t[nUdp]
+pArp          long      0                       ' arpent_t[ARP_SIZE]
+pTxf          long      0                       ' the one transmit frame (it is always sent immediately)
+pSendQ        long      0                       ' UDP send queue: sendrec_t and data, in a ring
+qWr           long      0                       ' written under the lock
+qRd           long      0                       ' written by the network
+listenPort    long      0[LISTENERS]            ' written under the lock
+svcTab        long      0[SERVICES]             ' written under the lock: addresses of service tables
+nSvc          long      0                       ' written under the lock, after svcTab
+newIp         long      0                       ' setAddress(): written under the lock
+newMask       long      0
+newGw         long      0
+wantAddr      long      0                       ' set under the lock, last; cleared by the network
+
+drv           long      0[D_LONGS]              ' copy of the driver's method table
+txMss         long      0                       ' largest TCP segment the driver can send
+udpMax        long      0                       ' largest UDP payload the driver can send
+macSet        long      0                       ' setMac() was used
+taskMode      long      0                       ' runAsTask() was used
+started       long      0                       ' written by the network cog: 0 = busy starting, 1 = running, or an error
+
+' written by the network
+myIp          long      0                       ' 0 = no address yet
+myMask        long      0
+myGw          long      0
+ttlOut        long      TTL
+tickMs        long      0
+nowSec        long      0                       ' getsec() at the start of this pass
+svcMax        long      0                       ' clocks
+ipId          long      0
+link          long      0
+hop           long      0
+cIn           long      0
+cOut          long      0
+cBad          long      0
+cRetrans      long      0
+cNoSock       long      0
+cNoRoute      long      0
+dGood         long      0
+dBad          long      0
+dFull         long      0
+passes        long      0
+
+myMac         byte      0[8]
+macBcast      byte      $FF, $FF, $FF, $FF, $FF, $FF
+macMulti      byte      $01, $00, $5E, $00, $00, $00
+
+
+' ============================================================================ start and service ===
+
+PUB ip4(a, b, c, d) : ip
+'' Build an address: ip4(192,168,1,10)
+  ip := a << 24 | b << 16 | c << 8 | d
+
+
+PUB setMac(pMac)
+'' Use this MAC address (6 bytes) in place of the one stored on the board.  Call it before start().
+  bytemove(@myMac, pMac, 6)
+  macSet := true
+
+
+PUB runAsTask()
+'' Do not use a cog for the stack: run it as a task in the cog that calls start().  Call it before start().
+'' That cog must then keep calling TASKNEXT() or a waiting call.
+  taskMode := true
+
+
+PUB start(pDriver, pMem, ip, mask, gateway) : r
+'' Start the driver and the network cog, with 4 TCP and 4 UDP sockets.  Returns 0, or an error (< 0).
+''   pDriver = driver() of an Ethernet driver whose pins have been set
+''   pMem    = memory for the sockets: long netMem[net.DEFAULT_LONGS]
+''   ip      = our address, or 0 to start without one: see net_dhcp.spin2 and setAddress()
+  return startSized(pDriver, pMem, DEFAULT_LONGS, DEFAULT_TCP, DEFAULT_UDP, ip, mask, gateway)
+
+
+PUB startSized(pDriver, pMem, longs, tcpSocks, udpSocks, ip, mask, gateway) : r | pStack, max
+'' As start(), with your own number of sockets, at least 1 of each kind.
+''   longs = size of pMem: net.BASE_LONGS + tcpSocks * net.TCP_LONGS + udpSocks * net.UDP_LONGS, or more
+  if running
+    return E_STATE
+  if tcpSocks < 1 || tcpSocks > MAX_SOCKS || udpSocks < 1 || udpSocks > MAX_SOCKS
+    return E_MEMORY
+  if longs < BASE_LONGS + tcpSocks * TCP_LONGS + udpSocks * UDP_LONGS
+    return E_MEMORY
+  if long[pDriver][D_VERSION] <> DRV_VERSION
+    return E_DRIVER
+  if lockNo < 0
+    lockNo := locknew()
+    if lockNo < 0
+      return E_NOCOG
+  longmove(@drv, pDriver, D_LONGS)
+  max    := drv[D_MAXFRAME] <# ETH_MAX
+  txMss  := max - sizeof(eth_t) - sizeof(ip_t) - sizeof(tcp_t)
+  udpMax := max - sizeof(eth_t) - sizeof(ip_t) - sizeof(udp_t)
+
+  nTcp := tcpSocks
+  nUdp := udpSocks
+  pStack := shareOut(pMem)
+  longfill(@listenPort, 0, LISTENERS)
+  longfill(@svcTab, 0, SERVICES)
+  nSvc := wantAddr := svcMax := 0
+  ttlOut := TTL
+  tickMs := getms()
+  qWr := qRd := 0
+  cIn := cOut := cBad := cRetrans := cNoSock := cNoRoute := 0
+  dGood := dBad := dFull := 0
+  passes := 0
+  myIp   := ip
+  myMask := mask
+  myGw   := gateway
+  link   := false
+
+  if taskMode
+    r := startDriver()
+    if r < 0
+      return
+#ifndef __FLEXSPIN__
+    if taskspin(NEWTASK, service(), pStack) < 0
+      return E_NOCOG
+#endif
+  else
+    started := 0
+    if cogspin(NEWCOG, netCog(), pStack) < 0
+      return E_NOCOG
+    repeat until r := started
+      idle()
+    if r < 0
+      return
+  running := true
+  return 0
+
+
+PRI startDriver() : r | f
+' In the cog that will use the driver: the pins and the transmit event belong to a cog
+  ifnot macSet
+    f := drv[D_GETMAC]
+    ifnot f(@myMac):1
+      return E_DRIVER
+  f := drv[D_START]
+  ifnot f(@myMac):1
+    return E_DRIVER
+
+
+PRI netCog() | r
+' The network cog
+  r := startDriver()
+  if r < 0
+    started := r                        ' last: start() now returns
+    cogstop(cogid())
+  started := 1
+  repeat
+    poll()
+
+
+PRI shareOut(p) : pStack | i, ^tcb_t c, ^udpsock_t q
+' Divide the program's memory.  Only the tables are cleared.
+  pStack := p
+  p      += TASK_LONGS * 4
+  pTxf   := p
+  p      += TXF_LONGS * 4
+  pSendQ := p
+  p      += UDP_SENDQ
+  pArp   := p
+  p      += ARP_LONGS * 4
+  pTcb   := p
+  p      += nTcp * sizeof(tcb_t)
+  pUsock := p
+  p      += nUdp * sizeof(udpsock_t)
+  longfill(pArp, 0, (p - pArp) / 4)
+  repeat i from 0 to nTcp - 1
+    [c]   := tcbAt(i)
+    c.pRx := p
+    p     += TCP_RXBUF
+    c.pTx := p
+    p     += TCP_TXBUF
+  repeat i from 0 to nUdp - 1
+    [q]     := usockAt(i)
+    q.pRing := p
+    p       += UDP_RXBUF
+
+
+PRI service()
+' The network task
+  repeat
+    poll()
+    tasknext()
+
+
+PRI idle()
+' Let the other tasks run.  (The FlexSpin branch is only used by the simulation tests.)
+#ifdef __FLEXSPIN__
+  poll()
+#else
+  tasknext()
+#endif
+
+
+PRI lockIn()
+' Hold the lock for a short time only.  NEVER wait or call TASKNEXT() before lockOut(): locks belong to a cog,
+' so another task in this cog would be let in too, and other cogs stand still.
+  repeat until locktry(lockNo)
+
+
+PRI lockOut()
+  lockrel(lockNo)
+
+
+PUB poll() | p, n, fFrame, fDone, f, ^tcb_t c, ^udpsock_t q
+'' One pass of the stack.  start() creates a cog or task that calls this; you do not normally need it.
+'' Only the network cog or task may call it.
+  if wantAddr
+    newAddress()
+  fFrame := drv[D_RXFRAME]
+  fDone  := drv[D_RXDONE]
+  repeat 8                              ' leave room for transmit and timers under heavy traffic
+    p, n := fFrame():2
+    if n == 0
+      quit
+    cIn++
+    rxEth(p, n)
+    fDone()
+  f := drv[D_LINKUP]
+  p := link
+  link := f():1
+  if link <> p
+    announce()
+    if link
+      askAll()
+  if getsec() <> nowSec
+    nowSec := getsec()
+    checkAlive()
+  if ++passes & 255 == 0                ' only the network may call the driver, so keep a copy
+    f := drv[D_STATS]
+    dGood, dBad, dFull := f():3
+  [c] := pTcb
+  repeat nTcp
+    if c.owned                          ' a request always has an owner
+      if c.wantConn
+        doConnect([c])
+      if c.wantEnd
+        doEnd([c])
+    if c.state <> CLOSED
+      tcpRun([c])
+    [c] += sizeof(tcb_t)
+  [q] := pUsock
+  repeat nUdp
+    if q.wantClose
+      q.wantClose := false
+      q.port := 0                       ' last: from here on the socket can be claimed again
+    [q] += sizeof(udpsock_t)
+  if nSvc
+    if getms() - tickMs >= TICK_MS
+      tickMs := getms()
+      repeat n from 0 to nSvc - 1
+        runService(long[svcTab[n]][S_TICK], 0, 0, 0, 0, true)
+  if qWr <> qRd
+    sendQueued()
+
+
+PUB version() : pStr
+'' Version of the project: date (year month day) . release . build
+  return @"20261227.1.1"
+
+
+PUB linkUp() : up
+  return link
+
+
+PUB address() : ip, mask, gateway
+'' Our IP address, or 0 if we have none yet
+  return myIp, myMask, myGw
+
+
+PUB setAddress(ip, mask, gateway) : r
+'' Change our address while running; 0 = no address.  Returns at once; the network does it on its next pass.
+'' If ip differs from the old one, all open TCP connections end with E_CLOSED.
+  ifnot running
+    return E_STATE
+  lockIn()
+  newIp    := ip
+  newMask  := mask
+  newGw    := gateway
+  wantAddr := true                      ' last
+  lockOut()
+
+
+PUB waitReady(ms) : r | t
+'' Wait until the link is up and we have an address.  Returns 0, or an error (< 0).
+  ifnot running
+    return E_STATE
+  t := getms()
+  repeat until link && myIp && not wantAddr
+    if expired(t, ms)
+      return E_TIMEOUT
+    idle()
+
+
+' ====================================================================================== services ===
+
+PUB addService(pTable) : r
+'' Add a small background job that runs in the network cog, such as net_dhcp.spin2.  Call it after start().
+'' Returns 0, or an error (< 0): at most SERVICES (4).  pTable = S_LONGS longs that stay in place:
+''   S_PORT    UDP port of the service; its datagrams do not go to the program's sockets
+''   S_PACKET  method(pData, len, fromIp, fromPort), called for each datagram
+''   S_TICK    method(), called about 10 times a second
+'' The service fills in those three.  We add pointers to serviceSend, address, setAddress, linkUp and macAddr as
+'' S_SEND, S_ADDRESS, S_SETADDR, S_LINK and S_MAC.  A service must call us through these: if it had this file in its
+'' own OBJ block, the compiler could give it a second copy of the stack, which is not running.
+'' The methods must finish within 200 us and must not wait or call TASKNEXT().  They send with serviceSend().
+  ifnot running
+    return E_STATE
+  r := E_NOSOCK
+  lockIn()
+  if nSvc < SERVICES
+    long[pTable][S_SEND]    := @serviceSend
+    long[pTable][S_ADDRESS] := @address
+    long[pTable][S_SETADDR] := @setAddress
+    long[pTable][S_LINK]    := @linkUp
+    long[pTable][S_MAC]     := @macAddr
+    svcTab[nSvc] := pTable
+    nSvc++                              ' last: the network now calls it
+    r := 0
+  lockOut()
+
+
+PUB serviceSend(sport, ip, port, p, n, hops) : r
+'' For services: like udpSend(), but from any port, with a time to live, and also while we have no address
+  if n < 0 || n > udpMax
+    return E_SIZE
+  return queueSend(sport, ip, port, p, n, hops)
+
+
+PUB serviceMax() : us
+'' Longest time that one call of a service has taken.  Should stay below 200.
+  return svcMax / (clkfreq / 1_000_000)
+
+
+PUB macAddr() : p
+'' Address of our 6 byte MAC address
+  return @myMac
+
+
+PUB stats() : framesIn, framesOut, badSums, retransmits, noSocket
+  return cIn, cOut, cBad, cRetrans, cNoSock
+
+
+PUB rxStats() : good, bad, full
+'' Driver: frames accepted, frames with errors, times all receive buffers were in use.
+'' Brought up to date every 256 passes of the stack.
+  return dGood, dBad, dFull
+
+
+' ================================================================================= TCP: user API ==
+
+PUB tcpListen(port) : ok | i
+'' Accept connections on this port.  Use tcpAccept() to collect them.  False if LISTENERS ports are in use.
+  if not running || port == 0           ' 0 marks a free entry
+    return false
+  lockIn()
+  ifnot ok := isListening(port)
+    repeat i from 0 to LISTENERS - 1
+      if listenPort[i] == 0
+        listenPort[i] := port
+        ok := true
+        quit
+  lockOut()
+
+
+PUB tcpAccept(port, ms) : s | t
+'' Wait for a connection on a listening port.  Several tasks and cogs may wait on the same port.
+'' Returns a socket, or an error (< 0).
+  ifnot running
+    return E_STATE
+  t := getms()
+  repeat
+    s := claimIncoming(port)
+    if s >= 0
+      return s
+    if expired(t, ms)
+      return E_TIMEOUT
+    idle()
+
+
+PRI claimIncoming(port) : s | i, ^tcb_t c
+' Look without the lock first: it is only needed when there is something to claim
+  [c] := pTcb
+  repeat i from 0 to nTcp - 1
+    if c.lport == port && not c.owned && canSend([c])
+      lockIn()
+      s := -1
+      if not c.owned && c.lport == port && canSend([c])
+        c.owned := true
+        s := i
+      lockOut()
+      if s >= 0
+        return s
+    [c] += sizeof(tcb_t)
+  return -1
+
+
+PUB tcpConnect(ip, port, ms) : s | t, ^tcb_t c
+'' Open a connection.  Returns a socket or an error (< 0).
+  ifnot running
+    return E_STATE
+  if myIp == 0
+    return E_NOADDR
+  lockIn()
+  s := freeTcb()
+  if s >= 0
+    [c] := tcbAt(s)
+    c.cIp      := ip
+    c.cPort    := port
+    c.owned    := true
+    c.wantConn := true                  ' last: the network now sends the SYN
+  lockOut()
+  if s < 0
+    return E_NOSOCK
+  t := getms()
+  repeat
+    ifnot c.wantConn                    ' until then, state is that of an earlier connection
+      case c.state
+        ESTAB, CLOSE_WAIT:
+          return s
+        CLOSED:
+          t := c.err
+          tcpClose(s)
+          return t
+    if expired(t, ms)
+      t := (not c.wantConn && c.arpWait) ? E_NOROUTE : E_TIMEOUT
+      tcpAbort(s)
+      return t
+    idle()
+
+
+PUB tcpSend(s, p, n) : r | k, ^tcb_t c
+'' Queue n bytes for sending, waiting for buffer space as needed.  Returns n, or E_CLOSED.
+  [c] := tcbAt(s)
+  r := n
+  repeat while n > 0
+    if not canSend([c])
+      return E_CLOSED
+    k := (TCP_TXBUF - (c.txEnd - c.sndUna)) <# n
+    if k > 0
+      ringPut(c.pTx, TCP_TXBUF, c.txEnd - c.iss - 1, p, k)
+      c.txEnd += k                      ' after the data: the network may send it from here on
+      p += k
+      n -= k
+    if n > 0
+      idle()
+  if not canSend([c])
+    return E_CLOSED
+
+
+PUB tcpSendStr(s, pz) : r
+'' Send a zero-terminated string
+  return tcpSend(s, pz, strsize(pz))
+
+
+PUB tcpRecv(s, p, max, ms) : n | t, fin, st, ^tcb_t c
+'' Wait for data and copy up to max bytes to p.
+'' Returns the byte count, 0 when the other side has finished, E_TIMEOUT or E_CLOSED.
+  [c] := tcbAt(s)
+  t := getms()
+  repeat
+    st  := c.state                      ' read these BEFORE the count: the last data may arrive in between
+    fin := c.rxFin
+    n   := (c.rxWr - c.rxRd) <# max
+    if n > 0
+      ringGet(c.pRx, TCP_RXBUF, c.rxRd, p, n)
+      c.rxRd += n                       ' after the copy: the network may use the space from here on
+      return n
+    if fin
+      return 0
+    if st == CLOSED
+      return E_CLOSED
+    if expired(t, ms)
+      return E_TIMEOUT
+    idle()
+
+
+PUB tcpRecvLine(s, p, max, ms) : n | c
+'' Receive one CR/LF or LF terminated line as a zero-terminated string without the line end.
+'' Characters beyond max-1 are discarded.  Returns the length, or a tcpRecv() error; E_CLOSED at end.
+  repeat
+    c := 0
+    n := n
+    case tcpRecv(s, @c, 1, ms)
+      1:
+        if c == 10
+          byte[p][n] := 0
+          return n
+        if c <> 13 && n < max - 1
+          byte[p][n++] := c
+      E_TIMEOUT:
+        return E_TIMEOUT
+      other:
+        return E_CLOSED
+
+
+PUB tcpAvailable(s) : n | ^tcb_t c
+'' Bytes that tcpRecv() would return without waiting
+  [c] := tcbAt(s)
+  return c.rxWr - c.rxRd
+
+
+PUB tcpUnsent(s) : n | ^tcb_t c
+'' Bytes not yet acknowledged by the other side
+  [c] := tcbAt(s)
+  return c.txEnd - c.sndUna
+
+
+PUB tcpConnected(s) : yes
+  return canSend(tcbAt(s))
+
+
+PUB tcpPeer(s) : ip, port | ^tcb_t c
+  [c] := tcbAt(s)
+  return c.rip, c.rport
+
+
+PUB tcpState(s) : st | ^tcb_t c
+  [c] := tcbAt(s)
+  return c.state
+
+
+PUB tcpClose(s)
+'' Finish sending what is queued, then close.  Returns at once; do not use the socket after this.
+  askEnd(s, END_CLOSE)
+
+
+PUB tcpAbort(s)
+'' Drop the connection (sends a reset).  Returns at once; do not use the socket after this.
+  askEnd(s, END_ABORT)
+
+
+PRI askEnd(s, how) | ^tcb_t c
+  [c] := tcbAt(s)
+  if c.owned && c.wantEnd == 0
+    c.wantEnd := how
+
+
+' ================================================================================= UDP: user API ==
+
+PUB udpOpen(port) : u | i, ^udpsock_t q
+'' Open a UDP port, or any free port if port = 0.  Returns a socket or an error (< 0).
+'' Datagrams are queued for udpRecv().
+  ifnot running
+    return E_STATE
+  u := E_NOSOCK
+  lockIn()
+  repeat i from 0 to nUdp - 1
+    [q] := usockAt(i)
+    if q.port == 0
+      q.handler := 0
+      q.wr := q.rd := q.dropped := 0
+      q.port := port ? port : 49152 + (getrnd() & $3FFF)        ' last: the network now uses the socket
+      u := i
+      quit
+  lockOut()
+
+
+PUB udpHandler(u, method) | ^udpsock_t q
+'' Advanced: have datagrams for this socket handed to  method(pData, len, fromIp, fromPort)  in place of
+'' queueing them for udpRecv().  0 = queue them again.
+'' The method is called from the network cog or task with the data still in the receive ring: no copy, best for
+'' E1.31 / DDP.  It must be quick and must not call TASKNEXT() or any waiting call.  udpSend() is allowed.
+  [q] := usockAt(u)
+  q.handler := method
+
+
+PUB udpClose(u) | ^udpsock_t q
+'' Returns at once; do not use the socket after this.
+  [q] := usockAt(u)
+  if q.port
+    q.wantClose := true
+
+
+PUB udpDropped(u) : n | ^udpsock_t q
+'' Datagrams lost because the receive queue of this socket was full
+  [q] := usockAt(u)
+  return q.dropped
+
+
+PUB udpNoRoute() : n
+'' Datagrams, from all sockets, that were queued by udpSend() and then dropped because the address did not
+'' answer ARP
+  return cNoRoute
+
+
+PUB udpSend(u, ip, port, p, n) : r | sport, ^udpsock_t q
+'' Queue one datagram for sending.  Never waits.  Returns n, or an error (< 0).
+'' E_FULL means that nothing was queued: call TASKNEXT() and try again.
+'' Broadcast (255.255.255.255 or subnet) and multicast addresses are fine.
+  ifnot running
+    return E_STATE
+  if n < 0 || n > udpMax
+    return E_SIZE
+  [q] := usockAt(u)
+  sport := q.port
+  if sport == 0
+    return E_CLOSED
+  if myIp == 0
+    return E_NOADDR
+  return queueSend(sport, ip, port, p, n, TTL)
+
+
+PRI queueSend(sport, ip, port, p, n, hops) : r | need, sendrec_t h
+  h.ip    := ip
+  h.port  := port
+  h.sport := sport
+  h.len   := n
+  h.ttl   := hops
+  need    := sizeof(sendrec_t) + n
+  r       := E_FULL
+  lockIn()
+  if UDP_SENDQ - (qWr - qRd) >= need
+    ringPut(pSendQ, UDP_SENDQ, qWr, @h, sizeof(sendrec_t))
+    ringPut(pSendQ, UDP_SENDQ, qWr + sizeof(sendrec_t), p, n)
+    qWr += need                         ' after the data: the network may send it from here on
+    r := n
+  lockOut()
+
+
+PUB udpRecv(u, p, max, ms) : n, ip, port | t, ^udpsock_t q, udprec_t h
+'' Wait for a datagram and copy it to p (cut off at max bytes).
+'' Returns its full length (0 is a valid empty datagram) and the sender, or E_TIMEOUT.
+  [q] := usockAt(u)
+  t := getms()
+  repeat
+    if q.wr <> q.rd
+      ringGet(q.pRing, UDP_RXBUF, q.rd, @h, sizeof(udprec_t))
+      ringGet(q.pRing, UDP_RXBUF, q.rd + sizeof(udprec_t), p, h.len <# max)
+      n    := h.len
+      ip   := h.ip
+      port := h.port
+      q.rd += sizeof(udprec_t) + n      ' after the copy: the network may use the space from here on
+      return
+    if expired(t, ms)
+      n := E_TIMEOUT
+      return
+    idle()
+
+
+' ============================================================== requests, carried out by the network ==
+
+PRI runService(fn, p, n, ip, port, isTick) | t
+' Call a method of a service and note how long it took
+  t := getct()
+  if isTick
+    fn()
+  else
+    fn(p, n, ip, port)
+  t := getct() - t
+  if t +> svcMax
+    svcMax := t
+
+
+PRI newAddress() | ip, mask, gw, ^tcb_t c
+' Take over what setAddress() left for us
+  lockIn()
+  ip   := newIp
+  mask := newMask
+  gw   := newGw
+  wantAddr := false
+  lockOut()
+  if ip <> myIp
+    [c] := pTcb
+    repeat nTcp
+      if c.state <> CLOSED
+        dropTcb([c], E_CLOSED)          ' the other side knows us by the old address
+      [c] += sizeof(tcb_t)
+  if ip <> myIp || mask <> myMask || gw <> myGw
+    longfill(pArp, 0, ARP_LONGS)
+  myMask := mask
+  myGw   := gw
+  if ip <> myIp
+    myIp := ip
+    announce()
+
+
+PRI doConnect(^tcb_t c) | port
+  resetTcb([c])
+  repeat
+    port := 49152 + (getrnd() & $3FFF)
+  while findTcb(c.cIp, c.cPort, port)
+  c.rip   := c.cIp
+  c.rport := c.cPort
+  c.lport := port
+  c.state := SYN_SENT
+  sendSyn([c])
+  c.wantConn := false                   ' last: the program now looks at state
+
+
+PRI doEnd(^tcb_t c)
+  if c.wantEnd == END_ABORT
+    doAbort([c])
+  else
+    case c.state
+      ESTAB:
+        c.finQ  := true
+        c.state := FIN_WAIT1
+      CLOSE_WAIT:
+        c.finQ  := true
+        c.state := LAST_ACK
+      SYN_SENT, SYN_RCVD:
+        doAbort([c])
+  c.wantEnd := 0
+  c.owned   := false                    ' last: from here on the socket can be claimed again
+
+
+PRI doAbort(^tcb_t c)
+' Drop the connection immediately
+  if c.state <> CLOSED && c.state <> SYN_SENT && c.state <> TIME_WAIT
+    sendSeg([c], F_RST | F_ACK, c.sndNxt, 0)
+  c.state := CLOSED
+
+
+PRI sendQueued() | n, p, sendrec_t h
+' Send waiting datagrams, at most 4 per pass so that receive is not starved
+  repeat 4
+    if qWr == qRd
+      return
+    ringGet(pSendQ, UDP_SENDQ, qRd, @h, sizeof(sendrec_t))
+    n := h.len
+    if nextMac(h.ip)
+      p := pTxf + sizeof(eth_t) + sizeof(ip_t)
+      ringGet(pSendQ, UDP_SENDQ, qRd + sizeof(sendrec_t), p + sizeof(udp_t), n)
+      ttlOut := h.ttl
+      udpOut(p, h.sport, h.ip, h.port, n)
+      ttlOut := TTL
+    elseif isSilent(h.ip)
+      cNoRoute++
+    else
+      return                            ' wait for the ARP answer
+    qRd += sizeof(sendrec_t) + n
+
+
+' ==================================================================================== receive =====
+
+PRI rxEth(p, n) | ^eth_t e
+  [e] := p
+  p += sizeof(eth_t)
+  n -= sizeof(eth_t)
+  case endianw(e.kind)
+    ET_IP:
+      if n >= sizeof(ip_t)
+        rxIp(p, n, @e.src)
+    ET_ARP:
+      if n >= sizeof(arp_t)
+        rxArp(p)
+
+
+PRI rxArp(p) | ^arp_t a, ^arp_t r, ip
+  [a] := p
+  if a.htype <> endianw(1) || a.ptype <> endianw(ET_IP)
+    return
+  ip := endianl(a.spa)
+  if myIp && endianl(a.tpa) == myIp
+    arpLearn(ip, @a.sha, true)
+    if a.oper == endianw(1)
+      [r] := pTxf + sizeof(eth_t)
+      r.htype := a.htype
+      r.ptype := a.ptype
+      r.hlen  := 6
+      r.plen  := 4
+      r.oper  := endianw(2)
+      bytemove(@r.sha, @myMac, 6)
+      r.spa := a.tpa
+      bytemove(@r.tha, @a.sha, 6)
+      r.tpa := a.spa
+      ethOut(@a.sha, ET_ARP, sizeof(arp_t))
+  else
+    arpLearn(ip, @a.sha, false)         ' refresh an entry we already have
+
+
+PRI rxIp(p, n, pSrcMac) | ^ip_t h, hl, len, src, dst
+  [h] := p
+  hl  := (h.vihl & 15) << 2
+  len := endianw(h.len)
+  if h.vihl >> 4 <> 4 || hl < sizeof(ip_t) || len < hl || len > n
+    return
+  if csum(p, hl, 0) <> $FFFF
+    cBad++
+    return
+  if endianw(h.frag) & $3FFF            ' fragments are not supported
+    return
+  src := endianl(h.src)
+  dst := endianl(h.dst)
+  p += hl
+  n := len - hl
+  if myIp && dst == myIp
+    if onLan(src)
+      arpLearn(src, pSrcMac, true)      ' saves an ARP round trip for the answer
+    case h.proto
+      PR_TCP:
+        rxTcp(p, n, src)
+      PR_UDP:
+        rxUdp(p, n, src, dst)
+      PR_ICMP:
+        rxIcmp(p, n, src)
+  elseif h.proto == PR_UDP && (isBcast(dst) || dst >> 28 == 14 || myIp == 0)  ' (a DHCP server may use the new address)
+    rxUdp(p, n, src, dst)
+
+
+PRI rxIcmp(p, n, src) | ^icmp_t q
+  if n < sizeof(icmp_t) + 4 || n > udpMax + 8 || csum(p, n, 0) <> $FFFF
+    return
+  [q] := p
+  if q.kind == 8 && nextMac(src)
+    [q] := pTxf + sizeof(eth_t) + sizeof(ip_t)
+    bytemove([q], p, n)
+    q.kind := 0
+    q.sum  := 0
+    q.sum  := !csum([q], n, 0)
+    ipOut(src, PR_ICMP, n)
+
+
+PRI rxUdp(p, n, src, dst) | ^udp_t q, ^udpsock_t u, i, len, udprec_t h, fn
+  if n < sizeof(udp_t)
+    return
+  [q] := p
+  len := endianw(q.len)
+  if len < sizeof(udp_t) || len > n || q.dport == 0       ' port 0 marks a free socket
+    return
+  if q.sum && csum(p, len, pseudo(src, dst, PR_UDP, len)) <> $FFFF
+    cBad++
+    return
+  if nSvc
+    repeat i from 0 to nSvc - 1
+      if long[svcTab[i]][S_PORT] == endianw(q.dport)
+        runService(long[svcTab[i]][S_PACKET], p + sizeof(udp_t), len - sizeof(udp_t), src, endianw(q.sport), false)
+        return
+  [u] := pUsock - sizeof(udpsock_t)
+  repeat nUdp
+    [u] += sizeof(udpsock_t)
+    if u.port == endianw(q.dport) && not u.wantClose
+      h.ip   := src
+      h.port := endianw(q.sport)
+      h.len  := len - sizeof(udp_t)
+      p += sizeof(udp_t)
+      if fn := u.handler
+        fn(p, h.len, src, h.port)
+      elseif UDP_RXBUF - (u.wr - u.rd) >= sizeof(udprec_t) + h.len
+        ringPut(u.pRing, UDP_RXBUF, u.wr, @h, sizeof(udprec_t))
+        ringPut(u.pRing, UDP_RXBUF, u.wr + sizeof(udprec_t), p, h.len)
+        u.wr += sizeof(udprec_t) + h.len        ' after the data: the program may read it from here on
+      else
+        u.dropped++
+      return
+
+
+' ================================================================================ TCP: receive ====
+
+PRI rxTcp(p, n, src) | ^tcp_t q, ^tcb_t c, hl, seq, ack, fl, wnd, s, len, k
+  if n < sizeof(tcp_t)
+    return
+  if csum(p, n, pseudo(src, myIp, PR_TCP, n)) <> $FFFF
+    cBad++
+    return
+  [q] := p
+  hl  := (q.off >> 4) << 2
+  if hl < sizeof(tcp_t) || hl > n
+    return
+  seq := endianl(q.seq)
+  ack := endianl(q.ack)
+  wnd := endianw(q.wnd)
+  fl  := q.flags
+  len := n - hl
+
+  [c] := findTcb(src, endianw(q.sport), endianw(q.dport))
+  if [c] == 0
+    if fl & (F_SYN | F_ACK | F_RST) == F_SYN && isListening(endianw(q.dport))
+      lockIn()                          ' tcpConnect() in another cog claims sockets too
+      s := freeTcb()
+      if s < 0
+        lockOut()
+        cNoSock++                       ' no answer: the client will try again
+        return
+      [c] := tcbAt(s)
+      resetTcb([c])
+      c.rip    := src
+      c.rport  := endianw(q.sport)
+      c.lport  := endianw(q.dport)
+      c.rcvNxt := seq + 1
+      c.sndWnd := wnd
+      c.mss    := peerMss(p, hl)
+      c.state  := SYN_RCVD              ' in use from here on
+      lockOut()
+      sendSyn([c])
+    elseif not (fl & F_RST)
+      sendReset(src, p, seq + len + ((fl & F_SYN) ? 1 : 0) + ((fl & F_FIN) ? 1 : 0))
+    return
+
+  if c.state == SYN_SENT
+    if fl & F_ACK && ack <> c.iss + 1
+      if not (fl & F_RST)
+        sendReset(src, p, 0)
+      return
+    if fl & F_RST
+      if fl & F_ACK
+        dropTcb([c], E_CLOSED)          ' connection refused
+      return
+    if fl & (F_SYN | F_ACK) == F_SYN | F_ACK
+      c.rcvNxt := seq + 1
+      c.sndUna := ack
+      c.sndWnd := wnd
+      c.mss    := peerMss(p, hl)
+      c.cwnd   := 4 * c.mss
+      c.state  := ESTAB
+      c.timerOn := false
+      c.tries  := 0
+      c.ackNow := true
+      heard([c])
+      rttSample([c])
+    return
+
+  ' --- is it in the window?
+  k := c.rcvNxt - seq                   ' bytes we have already
+  if fl & F_RST
+    if k == 0
+      dropTcb([c], E_CLOSED)
+    elseif k < 0 && -k < c.advWnd
+      c.ackNow := true                  ' challenge a blind reset
+    return
+  if fl & F_SYN
+    if c.state == SYN_RCVD && k == 1
+      sendSyn([c])                      ' our SYN+ACK was lost
+    else
+      c.ackNow := true
+    return
+  if not (fl & F_ACK)
+    return
+  heard([c])
+
+  ' --- acknowledgement
+  if c.state == SYN_RCVD
+    if ack <> c.iss + 1
+      sendReset(src, p, 0)
+      return
+    c.state   := ESTAB
+    c.cwnd    := 4 * c.mss
+  if ack - c.sndMax > 0
+    c.ackNow := true                    ' acknowledges something we never sent
+    return
+  if ack - c.sndUna > 0
+    newAck([c], ack)
+    c.sndWnd := wnd
+  elseif ack == c.sndUna
+    if len == 0 && wnd == c.sndWnd && c.sndMax <> c.sndUna && not (fl & F_FIN)
+      if ++c.dupAcks == 3
+        fastRetransmit([c])
+    if wnd == 0
+      c.tries := 0                      ' closed window, but the other side is alive
+    c.sndWnd := wnd
+  if c.state == CLOSED
+    return
+
+  if len == 0 && k > 0                  ' an old number and no data: the other side asks whether we are still there
+    c.ackNow := true
+
+  ' --- data and FIN, in order only; anything else is dropped and answered with a duplicate ACK
+  if len > 0 || fl & F_FIN
+    c.ackNow := true
+    if k < 0 || k > len
+      return
+    p += hl + k
+    len -= k
+    if len > 0
+      if c.rxFin
+        return
+      if not c.owned && c.state <> ESTAB
+        doAbort([c])                    ' closed by us, nobody will read this
+        return
+      k := len <# rxRoom([c])
+      ringPut(c.pRx, TCP_RXBUF, c.rxWr, p, k)
+      c.rxWr   += k
+      c.rcvNxt += k
+      if k < len
+        return                          ' no room for the rest, so ignore the FIN too
+    if fl & F_FIN && not c.rxFin
+      c.rxFin := true
+      c.rcvNxt++
+      case c.state
+        ESTAB:
+          c.state := CLOSE_WAIT
+        FIN_WAIT1:
+          c.state := CLOSING
+        FIN_WAIT2:
+          enterTimeWait([c])
+
+
+PRI heard(^tcb_t c)
+' The other side is alive
+  c.keepSec   := nowSec + KEEP_SEC
+  c.keepTries := 0
+
+
+PRI newAck(^tcb_t c, ack) | got
+  got := ack - c.sndUna
+  c.sndUna  := ack
+  if c.sndNxt - ack < 0                 ' we had gone back to resend, but it got there after all
+    c.sndNxt := ack
+  c.dupAcks := 0
+  c.tries   := 0
+  if c.rttOn && ack - c.rttSeq > 0
+    rttSample([c])
+  if c.cwnd < c.ssthresh
+    c.cwnd += got <# c.mss
+  else
+    c.cwnd += (c.mss * c.mss / c.cwnd) #> 1
+  c.cwnd <#= $FFFF
+  if ack == c.sndMax
+    c.timerOn := false
+  else
+    startTimer([c], c.rto)
+  if c.finQ && ack == c.txEnd + 1       ' our FIN is acknowledged
+    c.txEnd++                           ' account for it in sndUna .. txEnd
+    c.finQ := false
+    case c.state
+      FIN_WAIT1:
+        c.state := FIN_WAIT2
+        startTimer([c], 60_000)         ' do not wait for ever for the other side
+      CLOSING:
+        enterTimeWait([c])
+      LAST_ACK:
+        c.state := CLOSED
+
+
+PRI enterTimeWait(^tcb_t c)
+  c.state := TIME_WAIT
+  startTimer([c], TIME_WAIT_MS)
+
+
+PRI dropTcb(^tcb_t c, e)
+' Connection is dead.  The slot stays reserved until the owner calls tcpClose().
+  c.err     := e
+  c.state   := CLOSED
+  c.timerOn := false
+
+
+PRI peerMss(p, hl) : m | i, k
+  m := 536
+  i := sizeof(tcp_t)
+  repeat while i < hl
+    k := byte[p][i]
+    if k == 0
+      quit
+    if k == 1
+      i++
+      next
+    if i + 1 >= hl || byte[p][i + 1] < 2
+      quit
+    if k == 2 && i + 4 <= hl
+      m := byte[p][i + 2] << 8 | byte[p][i + 3]
+    i += byte[p][i + 1]
+  m := 64 #> m <# txMss
+
+
+' =========================================================================== TCP: send and timers ==
+
+PRI tcpRun(^tcb_t c) | t
+' Called for every open connection on every pass
+  t := getms()
+  if c.arpWait && nextMac(c.rip)        ' the address has been resolved: send now
+    c.arpWait := false
+    c.timerOn := true
+    c.timerMs := t
+    c.tries   := 0
+  if c.timerOn && t - c.timerMs >= 0
+    onTimer([c])
+  if c.state >= ESTAB && not c.rxFin && c.advWnd < 2 * txMss    ' the program has read: a closed or small window
+    if rxRoom([c]) - c.advWnd >= (txMss <# TCP_RXBUF / 2)       ' has opened up again, so tell the sender
+      c.ackNow := true
+  if c.state >= ESTAB && c.state <> TIME_WAIT
+    output([c])
+  if c.ackNow && c.state >= ESTAB
+    sendSeg([c], F_ACK, c.sndNxt, 0)
+
+
+PRI checkAlive() | ^tcb_t c
+' Called once a second
+  [c] := pTcb
+  repeat nTcp
+    if c.state == ESTAB || c.state == CLOSE_WAIT
+      if nowSec - c.keepSec >= 0
+        askAlive([c])
+    [c] += sizeof(tcb_t)
+
+
+PRI askAlive(^tcb_t c) | dead, ^arpent_t a
+' Ask whether the other side is still there: an ACK with an old sequence number, which it must answer.  If it no longer
+' knows the connection it should answer with a reset, and rxTcp() closes it.  But many firewalls, also the one of Windows,
+' keep silent.  So if a machine on our network answers ARP but not our questions, the connection is dead.
+  c.keepSec := nowSec + (c.keepTries < KEEP_QUICK ? 1 : 1 << (c.keepTries - 1))
+  ifnot link
+    return                              ' askAll() begins again when the link is back
+  dead := c.keepTries == KEEP_TRIES
+  if c.keepTries && onLan(c.rip)
+    [a] := arpSlot(c.rip)
+    if c.keepTries >= KEEP_QUICK && a.valid && getms() - a.known < 2500
+      dead := true
+    else
+      arpAsk([a])
+  if dead
+    sendSeg([c], F_RST | F_ACK, c.sndNxt, 0)
+    dropTcb([c], E_TIMEOUT)
+    return
+  c.keepTries++
+  if nextMac(c.rip)                     ' if not, this has asked for the address
+    sendSeg([c], F_ACK, c.sndUna - 1, 0)
+
+
+PRI askAll() | ^tcb_t c
+' The link is back.  The other side may have dropped its connections meanwhile, without being able to tell us.
+  [c] := pTcb
+  repeat nTcp
+    c.keepSec   := nowSec               ' at the next second
+    c.keepTries := 0
+    if c.timerOn && c.state <> TIME_WAIT && c.state <> FIN_WAIT2
+      c.rto     := RTO_FIRST            ' what waits to be sent again need not wait long now
+      c.tries   := 0
+      c.timerMs := getms() + 100        ' after announce()
+    [c] += sizeof(tcb_t)
+
+
+PRI onTimer(^tcb_t c)
+  case c.state
+    TIME_WAIT, FIN_WAIT2:
+      dropTcb([c], E_CLOSED)
+      return
+  if c.sndWnd == 0 && c.state >= ESTAB && c.txEnd - c.sndUna > 0 && c.tries < TCP_TRIES
+    c.tries++                           ' (any answer sets this back to 0)
+    c.rto := c.rto * 2 <# RTO_MAX
+    startTimer([c], c.rto)
+    sendSeg([c], F_ACK, c.sndUna, 1)    ' probe the closed window
+    if c.sndNxt == c.sndUna
+      bumpNxt([c], 1)
+    return
+  if ++c.tries > TCP_TRIES
+    if c.state >= ESTAB
+      sendSeg([c], F_RST | F_ACK, c.sndNxt, 0)
+    dropTcb([c], c.arpWait ? E_NOROUTE : E_TIMEOUT)
+    return
+  cRetrans++
+  c.rttOn := false                      ' never time a resent segment
+  c.rto := c.rto * 2 <# RTO_MAX
+  if c.state < ESTAB
+    sendSyn([c])
+    return
+  c.ssthresh := ((c.sndMax - c.sndUna) / 2) #> 2 * c.mss
+  c.cwnd     := c.mss
+  c.dupAcks  := 0
+  c.sndNxt   := c.sndUna                ' go back and send again from there
+  startTimer([c], c.rto)
+
+
+PRI fastRetransmit(^tcb_t c) | n
+  cRetrans++
+  c.rttOn    := false
+  c.ssthresh := ((c.sndMax - c.sndUna) / 2) #> 2 * c.mss
+  c.cwnd     := c.ssthresh
+  n := (c.txEnd - c.sndUna) <# c.mss
+  if n > 0
+    sendSeg([c], F_ACK | F_PSH, c.sndUna, n)
+  else
+    c.sndNxt := c.sndUna                ' only the FIN is missing
+  startTimer([c], c.rto)
+
+
+PRI output(^tcb_t c) | avail, room, n
+' Send what the window allows, at most 4 segments per pass so that receive is not starved
+  repeat 4
+    avail := c.txEnd - c.sndNxt
+    if avail > 0
+      room := (c.sndWnd <# c.cwnd) - (c.sndNxt - c.sndUna)
+      n := avail <# c.mss <# room
+      if n <= 0
+        if not c.timerOn                ' window closed: the timer will probe it
+          startTimer([c], c.rto)
+        return
+      if n < c.mss && n < avail && c.sndNxt <> c.sndUna
+        return                                  ' avoid silly small segments
+      ifnot sendSeg([c], F_ACK | (n == avail ? F_PSH : 0), c.sndNxt, n)
+        return
+      if c.sndNxt == c.sndMax && not c.rttOn
+        c.rttOn  := true
+        c.rttSeq := c.sndNxt
+        c.rttMs  := getms()
+      bumpNxt([c], n)
+    elseif avail == 0 && c.finQ
+      if sendSeg([c], F_ACK | F_FIN, c.sndNxt, 0)
+        bumpNxt([c], 1)
+      return
+    else
+      return
+
+
+PRI bumpNxt(^tcb_t c, n)
+  c.sndNxt += n
+  if c.sndNxt - c.sndMax > 0
+    c.sndMax := c.sndNxt
+  if not c.timerOn
+    startTimer([c], c.rto)
+
+
+PRI startTimer(^tcb_t c, ms)
+  c.timerOn := true
+  c.timerMs := getms() + ms
+
+
+PRI rttSample(^tcb_t c) | r, d
+' RFC 6298, in ms.  srtt is kept times 8, rttvar times 4.
+  r := getms() - c.rttMs
+  c.rttOn := false
+  if c.srtt == 0
+    c.srtt   := r << 3 #> 1
+    c.rttvar := r << 1
+  else
+    d := r - c.srtt >> 3
+    c.srtt   := (c.srtt + d) #> 1
+    c.rttvar += abs(d) - c.rttvar >> 2
+  c.rto := RTO_MIN #> (c.srtt >> 3 + c.rttvar) <# RTO_MAX
+
+
+PRI sendSyn(^tcb_t c) | ^tcp_t q, pOpt
+' SYN when connecting, SYN+ACK when answering, with our segment size
+  startTimer([c], c.rto)
+  if c.tries == 0
+    c.rttMs := getms()
+  ifnot nextMac(c.rip)
+    c.arpWait := true
+    return
+  [q]  := pTxf + sizeof(eth_t) + sizeof(ip_t)
+  pOpt := [q] + sizeof(tcp_t)
+  long[pOpt] := endianl($0204_0000 | RX_MSS)
+  tcpOut([c], (c.state == SYN_RCVD) ? F_SYN | F_ACK : F_SYN, c.iss, 4, 0)
+
+
+PRI sendSeg(^tcb_t c, flags, seq, n) : ok | p
+' Send n bytes of the send buffer starting at seq.  False if the MAC address is not known yet.
+  ifnot nextMac(c.rip)
+    c.arpWait := true
+    return false
+  p := pTxf + sizeof(eth_t) + sizeof(ip_t) + sizeof(tcp_t)
+  if n > 0
+    ringGet(c.pTx, TCP_TXBUF, seq - c.iss - 1, p, n)
+  tcpOut([c], flags, seq, 0, n)
+  return true
+
+
+PRI tcpOut(^tcb_t c, flags, seq, optLen, n) | ^tcp_t q, len
+  [q] := pTxf + sizeof(eth_t) + sizeof(ip_t)
+  q.sport := endianw(c.lport)
+  q.dport := endianw(c.rport)
+  q.seq   := endianl(seq)
+  if flags & F_ACK
+    q.ack := endianl(c.rcvNxt)
+    c.ackNow := false
+  else
+    q.ack := 0
+  q.off   := (sizeof(tcp_t) + optLen) << 2
+  q.flags := flags
+  c.advWnd := rxRoom([c])
+  q.wnd   := endianw(c.advWnd)
+  q.sum   := 0
+  q.urg   := 0
+  len     := sizeof(tcp_t) + optLen + n
+  q.sum   := !csum([q], len, pseudo(myIp, c.rip, PR_TCP, len))
+  ipOut(c.rip, PR_TCP, len)
+
+
+PRI sendReset(dst, pIn, ack) | ^tcp_t i, ^tcp_t q
+' Answer a segment that belongs to no connection
+  ifnot nextMac(dst)
+    return
+  [i] := pIn
+  [q] := pTxf + sizeof(eth_t) + sizeof(ip_t)
+  q.sport := i.dport
+  q.dport := i.sport
+  if i.flags & F_ACK
+    q.seq   := i.ack
+    q.ack   := 0
+    q.flags := F_RST
+  else
+    q.seq   := 0
+    q.ack   := endianl(ack)
+    q.flags := F_RST | F_ACK
+  q.off := sizeof(tcp_t) << 2
+  q.wnd := 0
+  q.sum := 0
+  q.urg := 0
+  q.sum := !csum([q], sizeof(tcp_t), pseudo(myIp, dst, PR_TCP, sizeof(tcp_t)))
+  ipOut(dst, PR_TCP, sizeof(tcp_t))
+
+
+' ================================================================================ TCP: helpers ====
+
+PRI tcbAt(s) : p
+  return pTcb + s * sizeof(tcb_t)
+
+
+PRI usockAt(u) : p
+  return pUsock + u * sizeof(udpsock_t)
+
+
+PRI freeTcb() : s | i, ^tcb_t c
+' Find a free slot, or one that is only in TIME_WAIT.  Call it with the lock held.
+  s := -1
+  repeat i from 0 to nTcp - 1
+    [c] := tcbAt(i)
+    if not c.owned
+      if c.state == CLOSED
+        return i
+      if c.state == TIME_WAIT && s < 0
+        s := i
+
+
+PRI resetTcb(^tcb_t c)
+' Network only, on a claimed slot.  Leaves the program's part (owned .. cPort) alone.
+  longfill(@c.state, 0, (sizeof(tcb_t) - (@c.state - [c])) / 4)
+  c.iss      := getrnd()
+  c.sndUna   := c.iss
+  c.sndNxt   := c.iss + 1               ' the SYN counts as one
+  c.sndMax   := c.iss + 1
+  c.txEnd    := c.iss + 1
+  c.mss      := 536
+  c.ssthresh := $FFFF
+  c.rto      := RTO_FIRST
+
+
+PRI findTcb(rip, rport, lport) : p | ^tcb_t c
+' Address of the connection, or 0
+  [c] := pTcb
+  repeat nTcp
+    if c.rport == rport && c.rip == rip && c.lport == lport
+      if c.state <> CLOSED
+        return [c]
+    [c] += sizeof(tcb_t)
+  return 0
+
+
+PRI isListening(port) : yes | i
+  if port == 0                          ' 0 marks a free entry
+    return false
+  repeat i from 0 to LISTENERS - 1
+    if listenPort[i] == port
+      return true
+
+
+PRI canSend(^tcb_t c) : yes | st
+  st := c.state                         ' read once: it may change
+  return st == ESTAB || st == CLOSE_WAIT
+
+
+PRI rxRoom(^tcb_t c) : n
+  return TCP_RXBUF - (c.rxWr - c.rxRd)
+
+
+PRI expired(t, ms) : yes
+  return ms <> FOREVER && getms() - t >= ms
+
+
+' =================================================================================== IP and ARP ===
+
+PRI ipOut(dst, proto, n) | ^ip_t h
+' Send the n payload bytes that are already in txf.  nextMac(dst) must have succeeded.
+  [h] := pTxf + sizeof(eth_t)
+  h.vihl  := $45
+  h.tos   := 0
+  n       += sizeof(ip_t)
+  h.len   := endianw(n)
+  h.id    := endianw(++ipId & $FFFF)
+  h.frag  := endianw($4000)             ' do not fragment
+  h.ttl   := ttlOut
+  h.proto := proto
+  h.sum   := 0
+  h.src   := endianl(myIp)
+  h.dst   := endianl(dst)
+  h.sum   := !csum([h], sizeof(ip_t), 0)
+  ethOut(hop, ET_IP, n)
+
+
+PRI udpOut(pUdp, sport, dst, dport, n) : r | ^udp_t q, len, k
+  [q] := pUdp
+  len := n + sizeof(udp_t)
+  q.sport := endianw(sport)
+  q.dport := endianw(dport)
+  q.len   := endianw(len)
+  q.sum   := 0
+  k := !csum(pUdp, len, pseudo(myIp, dst, PR_UDP, len)) & $FFFF
+  q.sum   := k ? k : $FFFF              ' 0 would mean "no checksum"
+  ipOut(dst, PR_UDP, len)
+  return n
+
+
+PRI ethOut(pMac, kind, n) | ^eth_t e, f
+  [e] := pTxf
+  bytemove(@e.dst, pMac, 6)
+  bytemove(@e.src, @myMac, 6)
+  e.kind := endianw(kind)
+  f := drv[D_TX]
+  f(pTxf, n + sizeof(eth_t))              ' the driver pads short frames
+  cOut++
+
+
+PRI onLan(ip) : yes
+  return (ip ^ myIp) & myMask == 0
+
+
+PRI isBcast(ip) : yes
+  return ip == $FFFF_FFFF || onLan(ip) && ip | myMask == $FFFF_FFFF
+
+
+PRI nextMac(ip) : pMac | ^arpent_t a
+' MAC address of the next hop towards ip, also left in hop for ipOut().
+' 0 if unknown; then an ARP request has been sent.  May use txf, so call it before filling txf.
+  if isBcast(ip)
+    return hop := @macBcast
+  if ip >> 28 == 14                     ' multicast: 01:00:5E + low 23 bits
+    macMulti[3] := ip.byte[2] & $7F
+    macMulti[4] := ip.byte[1]
+    macMulti[5] := ip.byte[0]
+    return hop := @macMulti
+  if not onLan(ip)
+    ip := myGw
+    if ip == 0
+      return 0
+  [a] := arpSlot(ip)
+  if a.valid
+    if getms() - a.known > 300_000 && getms() - a.asked > 1000
+      arpAsk([a])                       ' old: check it is still there, but keep using it
+    if getms() - a.known < 330_000
+      return hop := @a.mac
+    a.valid := false
+  if getms() - a.asked > 250
+    if getms() - a.asked > 2000         ' nobody has asked lately: isSilent() starts counting again
+      a.known := getms()
+    arpAsk([a])
+  return 0
+
+
+PRI isSilent(ip) : yes | ^arpent_t a
+' After nextMac(ip) returned 0: true if there is no point in waiting any longer for an ARP answer.
+' While an address stays silent this is true at once, so it does not hold up datagrams for others.
+  if not onLan(ip)
+    ip := myGw
+    if ip == 0
+      return true
+  [a] := arpSlot(ip)
+  return not a.valid && getms() - a.known >= ARP_WAIT_MS
+
+
+PRI arpSlot(ip) : p | k, age, best, ^arpent_t a
+' Address of the entry for ip, replacing the oldest one if there is none
+  best := -1
+  repeat k from 0 to ARP_SIZE - 1
+    [a] := pArp + k * sizeof(arpent_t)
+    if a.used
+      if a.ip == ip
+        return [a]
+      age := getms() - a.known
+    else
+      age := posx
+    if age > best
+      best := age
+      p := [a]
+  [a] := p
+  a.ip    := ip
+  a.used  := true
+  a.valid := false
+  a.known := getms()
+  a.asked := getms() - 1000
+
+
+PRI arpLearn(ip, pMac, add) | k, ^arpent_t a
+  if not onLan(ip) || ip == myIp || ip == 0
+    return
+  if add
+    [a] := arpSlot(ip)
+  else
+    repeat k from 0 to ARP_SIZE - 1
+      [a] := pArp + k * sizeof(arpent_t)
+      if a.used && a.ip == ip
+        quit
+    if k >= ARP_SIZE
+      return
+  bytemove(@a.mac, pMac, 6)
+  a.valid := true
+  a.known := getms()
+
+
+PRI arpAsk(^arpent_t e)
+  e.asked := getms()
+  arpRequest(e.ip)
+
+
+PRI announce()
+' Tell everybody our address.  A PC that has asked for it in vain stops asking for a while, but hears this.
+  if myIp && link
+    arpRequest(myIp)
+
+
+PRI arpRequest(ip) | ^arp_t a
+' Ask who has this address.  Everybody who hears it also learns ours.
+  [a] := pTxf + sizeof(eth_t)
+  a.htype := endianw(1)
+  a.ptype := endianw(ET_IP)
+  a.hlen  := 6
+  a.plen  := 4
+  a.oper  := endianw(1)
+  bytemove(@a.sha, @myMac, 6)
+  a.spa   := endianl(myIp)
+  bytefill(@a.tha, 0, 6)
+  a.tpa   := endianl(ip)
+  ethOut(@macBcast, ET_ARP, sizeof(arp_t))
+
+
+' ================================================================================ small helpers ===
+
+PRI pseudo(src, dst, proto, len) : sum
+' Start value for csum() covering the TCP/UDP pseudo header (little-endian sum)
+  src := endianl(src)
+  dst := endianl(dst)
+  sum := src.word[0] + src.word[1] + dst.word[0] + dst.word[1] + endianw(proto) + endianw(len)
+
+
+PRI csum(p, n, sum) : r | w, x
+' Internet checksum over n bytes at p, not inverted.  Works on little-endian words, so the result
+' can be stored directly.
+  org
+              mov     w, n
+              shr     w, #2             wz
+              rdfast  #0, p
+        if_z  jmp     #.tail
+.loop         rflong  x
+              add     sum, x            wc
+              addx    sum, #0
+              djnz    w, #.loop
+.tail         and     n, #3             wz
+        if_z  jmp     #.fold
+              rflong  x
+              shl     n, #3
+              sub     n, #1
+              zerox   x, n
+              add     sum, x            wc
+              addx    sum, #0
+.fold         getword r, sum, #1
+              getword x, sum, #0
+              add     r, x
+              getword x, r, #1
+              getword r, r, #0
+              add     r, x
+  end
+
+
+PRI ringPut(pRing, size, pos, p, n) | k
+  pos &= size - 1
+  k := n <# size - pos
+  bytemove(pRing + pos, p, k)
+  bytemove(pRing, p + k, n - k)
+
+
+PRI ringGet(pRing, size, pos, p, n) | k
+  pos &= size - 1
+  k := n <# size - pos
+  bytemove(p, pRing + pos, k)
+  bytemove(p + k, pRing, n - k)
+
+
+{
+ MIT License
+
+ Copyright (c) 2026 Terry E. Trapp, KE4PJW
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+ associated documentation files (the "Software"), to deal in the Software without restriction,
+ including without limitation the rights to use, copy, modify, merge, publish, distribute,
+ sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all copies or
+ substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+ NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+ OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+}

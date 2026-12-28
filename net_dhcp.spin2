@@ -1,0 +1,345 @@
+{Spin2_v55}
+'' =================================================================================================
+''  net_dhcp.spin2 - gets our IP address from a DHCP server and keeps it
+''
+''     net.start(eth.driver(), @netMem, 0, 0, 0)          ' start without an address
+''     net.addService(dhcp.service(@"myname"))
+''     net.waitReady(30_000)                              ' 0 when we have an address
+''
+''  * The host name goes along with every request, so a server that is set up for it can register the name in DNS.
+''  * Runs in the network cog, as a service of p2_tcpip.spin2.  Use one of these in a program.
+''  * The address is given up when the lease ends without an answer, or when the server says no.
+''  * After the cable has been out, the client asks again whether it may keep the address.
+''  * Damaged messages, and addresses that no computer can have, are ignored.
+''
+''  Not included: checking with ARP that nobody else uses the address, and options split over other fields.
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+
+CON
+  CLIENT_PORT = 68
+  SERVER_PORT = 67
+  BROADCAST   = $FFFF_FFFF
+  MAGIC       = $6382_5363
+
+  { state() }
+  #0, NOTHING, SELECTING, REQUESTING, BOUND, RENEWING, REBINDING
+
+  { message types }
+  DISCOVER = 1
+  OFFER    = 2
+  REQUEST  = 3
+  ACK      = 5
+  NAK      = 6
+
+  { offsets in a message }
+  M_XID     = 4
+  M_SECS    = 8
+  M_FLAGS   = 10
+  M_CIADDR  = 12
+  M_YIADDR  = 16
+  M_CHADDR  = 28
+  M_MAGIC   = 236
+  M_OPTIONS = 240
+  M_SIZE    = 300                       ' shortest message that every server accepts
+  M_ROOM    = 340                       ' M_OPTIONS and all options with the longest name
+
+  NAME_MAX  = 32
+  LOOK_US   = 100                       ' longest search in one message, or the driver's receive buffers might overflow
+
+  { options that packet() wants to see, one bit each }
+  WANT_0    = 1 << 1 | 1 << 3 | 1 << 6                                          ' 0 .. 31
+  WANT_32   = 1 << (51-32) | 1 << (53-32) | 1 << (54-32) | 1 << (58-32) | 1 << (59-32)  ' 32 .. 63
+
+  { the table for addService(): must match S_... in p2_tcpip.spin2 }
+  #0, S_PORT, S_PACKET, S_TICK, S_SEND, S_ADDRESS, S_SETADDR, S_LINK, S_MAC, S_LONGS
+
+
+DAT
+              alignl
+svc           long      0[S_LONGS]
+stage         long      0
+xid           long      0
+nextAt        long      0               ' second at which to send again
+tries         long      0
+sentAt        long      0
+offered       long      0               ' address
+server        long      0
+dnsIp         long      0               ' DNS server that came with the lease
+t1            long      0               ' seconds: begin to renew, begin to ask any server, end of the lease
+t2            long      0
+ends          long      0
+noEnd         long      0
+linkWas       long      0
+msg           long      0[M_ROOM / 4]
+host          byte      0[NAME_MAX + 1]
+
+
+PUB service(pName) : p | n
+'' pName = our host name: letters, digits and "-", at most 32 characters.  Give the result to net.addService().
+  n := strsize(pName) <# NAME_MAX
+  bytefill(@host, 0, NAME_MAX + 1)
+  bytemove(@host, pName, n)
+  linkWas := false
+  restart()
+  svc[S_PORT]   := CLIENT_PORT
+  svc[S_PACKET] := @packet
+  svc[S_TICK]   := @tick
+  return @svc
+
+
+PUB state() : s
+'' NOTHING .. REBINDING.  We have an address from BOUND on.
+  return stage
+
+
+PUB lease() : secondsLeft, serverIp
+'' Seconds until the lease ends, -1 if it never does.  Both are 0 without an address.
+  if stage >= BOUND
+    return noEnd ? -1 : ends - getsec(), server
+  return 0, 0
+
+
+PUB dnsServer() : ip
+'' The network's DNS server, 0 if we do not know one.  For net_dns.spin2: dns.serverFrom(@dhcp.dnsServer)
+  if stage >= BOUND
+    return dnsIp
+
+
+' ================================================================ called by the stack: never wait here ==
+
+PUB tick() | now
+  now := getsec()
+  if stage >= BOUND && not noEnd && now - ends >= 0
+    setAddr(0, 0, 0)
+    restart()
+    return                              ' ask next time, when the old address is no longer in use
+  if linkUp() <> linkWas
+    linkWas := not linkWas
+    if linkWas
+      if stage >= BOUND
+        enter(REBINDING)                ' we may be on another network now
+      else
+        restart()
+  ifnot linkWas
+    return
+  if stage == BOUND && not noEnd && now - t1 >= 0
+    enter(RENEWING)
+  if stage == RENEWING && not noEnd && now - t2 >= 0
+    enter(REBINDING)
+  if stage <> BOUND && now - nextAt >= 0
+    ask(now)
+
+
+PUB packet(p, n, fromIp, fromPort) | i, last, limit, code, size, v, kind, mask, gw, id, len, v1, v2, d, ip
+  if n <= M_OPTIONS || byte[p] <> 2 || long[p + M_XID] <> xid || long[p + M_MAGIC] <> endianl(MAGIC)
+    return
+  if not sameMac(p + M_CHADDR) || stage == BOUND || stage == NOTHING
+    return
+
+  kind := gw := id := len := v1 := v2 := d := 0
+  mask := $FFFF_FF00                    ' if the server does not say
+  i     := p + M_OPTIONS
+  last  := p + n
+  limit := getct() + clkfreq / (1_000_000 / LOOK_US)
+  repeat
+    code, size, i := nextOption(i, last, limit)
+    if code < 0
+      return                            ' damaged, or far too many options
+    if code == 0
+      quit
+    v := size >= 4 ? endianl(long[i]) : 0
+    case code
+      53: kind := size ? byte[i] : 0
+      1:  mask := v ? v : mask
+      3:  gw   := v
+      6:  d    := v                     ' the first one in the list
+      51: len  := v
+      54: id   := v
+      58: v1   := v
+      59: v2   := v
+    i += size
+  if mask == 0 || !mask & (!mask + 1)   ' the ones must come first
+    mask := $FFFF_FF00
+  ip := endianl(long[p + M_YIADDR])
+
+  case kind
+    OFFER:
+      if stage == SELECTING && usable(ip, mask)
+        offered := ip
+        server  := id ? id : fromIp
+        enter(REQUESTING)
+    ACK:
+      if stage >= REQUESTING && usable(ip, mask) && len
+        dnsIp := d
+        gotLease(ip, mask, gw, len, v1, v2)
+        if id
+          server := id
+    NAK:
+      if stage >= REQUESTING
+        if stage >= BOUND
+          setAddr(0, 0, 0)
+        restart()
+        nextAt := getsec() + 2          ' do not ask in a tight circle
+
+
+' ===================================================================================================
+
+PRI usable(ip, mask) : yes | net
+' Can a computer have this address?  Not 0.x, 127.x, multicast, or the first or last address of its network
+  net := ip.byte[3]
+  if net == 0 || net == 127 || net >= 224
+    return false
+  if !mask +> 1 && (ip & !mask == 0 || ip | mask == $FFFF_FFFF)
+    return false
+  return true
+
+
+PRI nextOption(i, last, limit) : code, size, at | x
+' The next option that we want to see, from i on.  code = 0 at the end; -1 if the message is damaged, or when the system
+' counter reaches limit.  In PASM2, because a message can hold hundreds of options.
+  org
+.next         getct   x
+              sub     x, limit
+              tjns    x, #.bad                  ' time is up
+              mov     code, #0
+              cmp     i, last           wcz
+        if_ae jmp     #.done
+              rdbyte  code, i
+              add     i, #1
+              tjz     code, #.next              ' only filling
+              cmp     code, #255        wz
+        if_e  mov     code, #0
+        if_e  jmp     #.done
+              cmp     i, last           wcz
+        if_ae jmp     #.bad
+              rdbyte  size, i
+              add     i, #1
+              mov     at, i
+              add     i, size
+              cmp     i, last           wcz
+        if_a  jmp     #.bad
+              cmp     code, #64         wc
+        if_ae jmp     #.next
+              testb   code, #5          wc
+        if_nc mov     x, ##WANT_0
+        if_c  mov     x, ##WANT_32
+              testb   x, code           wc
+        if_nc jmp     #.next
+              jmp     #.done
+.bad          neg     code, #1
+.done
+  end
+
+
+PRI restart()
+  enter(NOTHING)
+
+
+PRI enter(s)
+' Go to a state in which something has to be sent; tick() sends it
+  stage  := s
+  tries  := 0
+  nextAt := getsec()
+
+
+PRI gotLease(ip, mask, gw, len, v1, v2)
+  noEnd := len < 0                      ' $FFFF_FFFF = for ever; more than 68 years counts as that
+  t1    := sentAt + ((v1 > 0 && v1 < len) ? v1 : len / 2)
+  t2    := sentAt + ((v2 > 0 && v2 < len) ? v2 : len - len / 8)
+  ends  := sentAt + len
+  offered := ip
+  stage   := BOUND
+  setAddr(ip, mask, gw)
+
+
+PRI ask(now) | kind, p, n, f
+  if stage == REQUESTING && tries >= 4  ' the server that made the offer is silent
+    restart()
+  if stage == NOTHING
+    stage := SELECTING
+  if tries == 0 && stage <> REQUESTING  ' a request answers an offer, so it keeps the number
+    xid := getrnd()
+  kind := stage == SELECTING ? DISCOVER : REQUEST
+
+  bytefill(@msg, 0, M_ROOM)
+  msg.byte[0] := 1                      ' request
+  msg.byte[1] := 1                      ' Ethernet
+  msg.byte[2] := 6                      ' bytes in a MAC address
+  long[@msg + M_XID] := xid
+  if stage >= BOUND
+    long[@msg + M_CIADDR] := endianl(offered)
+  else
+    byte[@msg + M_FLAGS] := $80         ' please answer with a broadcast: we have no address yet
+  bytemove(@msg + M_CHADDR, macAddr(), 6)
+  long[@msg + M_MAGIC] := endianl(MAGIC)
+
+  p := @msg + M_OPTIONS
+  p := putByte(p, 53, kind)
+  byte[p++] := 61                       ' client identifier: type and MAC address
+  byte[p++] := 7
+  byte[p++] := 1
+  bytemove(p, macAddr(), 6)
+  p += 6
+  if n := strsize(@host)
+    byte[p++] := 12                     ' host name
+    byte[p++] := n
+    bytemove(p, @host, n)
+    p += n
+  if stage == REQUESTING
+    p := putLong(p, 50, offered)
+    p := putLong(p, 54, server)
+  byte[p++] := 55                       ' what we would like to know
+  byte[p++] := 6
+  bytemove(p, @wishes, 6)
+  p += 6
+  byte[p++] := 255
+
+  sentAt := now
+  nextAt := now + (2 << tries <# (stage >= BOUND ? 512 : 64))
+  tries  := tries + 1 <# 9
+  f := svc[S_SEND]
+  f(CLIENT_PORT, stage == RENEWING ? server : BROADCAST, SERVER_PORT, @msg, (p - @msg) #> M_SIZE, 64)
+
+
+' The stack, through the table that addService() has filled in
+
+PRI setAddr(ip, mask, gw) | f
+  f := svc[S_SETADDR]
+  f(ip, mask, gw)
+
+
+PRI linkUp() : up | f
+  f := svc[S_LINK]
+  return f():1
+
+
+PRI macAddr() : p | f
+  f := svc[S_MAC]
+  return f():1
+
+
+PRI putByte(p, code, v) : after
+  byte[p++] := code
+  byte[p++] := 1
+  byte[p++] := v
+  return p
+
+
+PRI putLong(p, code, v) : after
+  byte[p++] := code
+  byte[p++] := 4
+  long[p]   := endianl(v)
+  return p + 4
+
+
+PRI sameMac(p) : same | i, m
+  m := macAddr()
+  repeat i from 0 to 5
+    if byte[p][i] <> byte[m][i]
+      return false
+  return true
+
+DAT
+wishes        byte      1, 3, 6, 51, 58, 59     ' mask, router, DNS server, lease time, renewal times

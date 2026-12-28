@@ -1,0 +1,49 @@
+{Spin2_v55}
+'' TCP client: gets a page from a web server every 5 seconds and shows its first lines.
+'' Set the address of the server in main().  Compile with debug on.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+CON
+  _clkfreq = 300_000_000
+  PHY_BASE = 0                          ' first pin of the Ethernet board, a multiple of 8
+  SHOW     = 10                         ' lines to show
+
+OBJ
+  eth : "../eth_lan8720"                ' the driver for your Ethernet chip
+  net : "../p2_tcpip"
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]       ' memory for 4 TCP and 4 UDP sockets
+  byte  line[100]
+
+
+PUB main() | r, server
+  eth.setPins(PHY_BASE)
+  r := net.start(eth.driver(), @netMem, net.ip4(192,168,1,50), net.ip4(255,255,255,0), net.ip4(192,168,1,1))
+  if r < 0
+    debug("Ethernet did not start, error ", sdec_(r))
+    repeat
+
+  server := net.ip4(192,168,1,200)
+  repeat
+    getPage(server, 80)
+    waitms(5000)
+
+
+PRI getPage(ip, port) | s, n, count
+  s := net.tcpConnect(ip, port, 5000)
+  if s < 0
+    debug("No connection, error ", sdec_(s))      ' -1 no answer, -2 refused, -4 address not found
+    return
+
+  net.tcpSendStr(s, @\"GET / HTTP/1.0\r\n\r\n")
+  count := 0
+  repeat
+    n := net.tcpRecvLine(s, @line, 100, 5000)     ' longer lines are cut off
+    if n < 0                                      ' the server has closed, or sent nothing for 5 seconds
+      quit
+    if count++ < SHOW
+      debug(zstr_(@line))
+  debug("Lines received: ", udec_(count))
+  net.tcpClose(s)

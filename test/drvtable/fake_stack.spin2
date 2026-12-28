@@ -1,0 +1,42 @@
+{Spin2_v55}
+'' Stand-in for the TCP/IP stack: its data is in DAT, and it only knows the driver through the table.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+CON
+  #0, D_VERSION, D_MAXFRAME, D_START, D_RXFRAME, D_RXDONE, D_TX, D_LONGS
+
+DAT
+vec     long  0[D_LONGS]
+errors  long  0
+clocks  long  0
+done    long  0
+txbuf   long  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+
+PUB setDriver(p)
+  longmove(@vec, p, D_LONGS)
+
+PUB dataAddr() : p
+  return @vec
+
+PUB result() : isDone, nErrors, nClocks
+  return done, errors, clocks
+
+PUB run(n) | fStart, fFrame, fDone, fTx, i, p, len, ok, t
+'' n receive + release + transmit rounds, all through the table.  Runs in whichever cog calls it.
+  done := errors := 0
+  fStart := vec[D_START]
+  fFrame := vec[D_RXFRAME]
+  fDone  := vec[D_RXDONE]
+  fTx    := vec[D_TX]
+  ok := fStart():1
+  if not ok
+    errors++
+  t := getct()
+  repeat i from 0 to n - 1
+    p, len := fFrame():2
+    if len <> 60 + (i & 15)
+      errors++
+    fDone()
+    fTx(@txbuf, 60)
+  clocks := getct() - t
+  done := true

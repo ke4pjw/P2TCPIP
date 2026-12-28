@@ -1,0 +1,189 @@
+{Spin2_v55}
+'' =================================================================================================
+''  dns_test.spin2 - net_dns.spin2 on the hardware, driven by a PC that is also the DNS server
+''
+''  Address 192.168.1.50, DNS server 192.168.1.200.  Six tasks in two cogs wait on UDP ports 9 to 14 for
+''     2 bytes: timeout in ms, low byte first;  then a name and a zero byte
+''  look the name up and answer with 3 longs: result, address, milliseconds.
+''  An empty name returns: UDP port of the resolver, longest service call in us, wrong results at the start.
+''  TCP and UDP echo on port 7, to see that other traffic goes on.
+''
+''  Before that it checks, without a network, that net_dhcp.spin2 passes on the DNS server.
+''
+''     spinc -L . -d -r -p COM6 -t test/dns/dns_test.spin2          from the project folder
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+CON
+  _clkfreq = 300_000_000
+  PHY_BASE = 0
+  STACK    = 200
+  LINE     = 512
+  WORKERS  = 6
+  TCP_SOCKS = 4
+  UDP_SOCKS = 8
+  NET_LONGS = net.BASE_LONGS + TCP_SOCKS * net.TCP_LONGS + UDP_SOCKS * net.UDP_LONGS
+
+OBJ
+  eth  : "eth_lan8720"
+  net  : "p2_tcpip"
+  dhcp : "net_dhcp"
+  dns  : "net_dns"
+
+VAR
+  long  netMem[NET_LONGS]
+  long  stk[(WORKERS + 2) * STACK]
+  long  cogStk[STACK]
+  long  buf[(WORKERS + 2) * LINE / 4]
+  long  bad, pSvc
+  long  sent[100], sentLen, gotIp
+  byte  mac[8]
+
+
+PUB main() | r, r2, ip, i
+  bad := 0
+  dhcpCheck()
+  r, ip := dns.lookup(@"a.test", 100)
+  if r <> dns.E_STATE
+    bad += 1
+  r, ip := dns.lookup(@"200.1.2.3", 100)
+  if r <> 0 || ip <> net.ip4(200, 1, 2, 3)
+    bad += 1
+
+  eth.setPins(PHY_BASE)
+#ifdef NET_TASK
+  net.runAsTask()
+#endif
+  r := net.startSized(eth.driver(), @netMem, NET_LONGS, TCP_SOCKS, UDP_SOCKS, 0, net.ip4(255,255,255,0), 0)
+  pSvc := dns.service(0)
+  if net.addService(pSvc)
+    bad += 10
+  r2, ip := dns.lookup(@"a.test", 100)
+  if r2 <> dns.E_NOADDR
+    bad += 100
+  net.setAddress(net.ip4(192,168,1,50), net.ip4(255,255,255,0), 0)
+  net.waitReady(10_000)
+  r2, ip := dns.lookup(@"a.test", 100)
+  if r2 <> dns.E_NOSERVER
+    bad += 1000
+  dns.serverFrom(@server)
+  debug("start ", sdec_(r), "  wrong results ", udec_(bad), "  resolver port ", udec_(long[pSvc][net.S_PORT]))
+
+  net.tcpListen(7)
+  taskspin(NEWTASK, tcpEcho(6), @stk[6 * STACK])
+  taskspin(NEWTASK, udpEcho(7), @stk[7 * STACK])
+  repeat i from 0 to 2
+    taskspin(NEWTASK, worker(i), @stk[i * STACK])
+  cogspin(NEWCOG, second(), @cogStk)
+  repeat
+    tasknext()
+
+
+PUB server() : ip
+  return net.ip4(192, 168, 1, 200)
+
+
+PRI second() | i
+  repeat i from 3 to 5
+    taskspin(NEWTASK, worker(i), @stk[i * STACK])
+  repeat
+    tasknext()
+
+
+PRI worker(id) | u, n, ip, port, p, r, adr, t
+  p := @buf + id * LINE
+  u := net.udpOpen(9 + id)
+  repeat
+    n, ip, port := net.udpRecv(u, p, LINE - 1, net.FOREVER)
+    byte[p + n] := 0
+    if n < 3 || byte[p + 2] == 0
+      r, adr, t := long[pSvc][net.S_PORT], net.serviceMax(), bad
+    else
+      t := getms()
+      r, adr := dns.lookup(p + 2, word[p])
+      t := getms() - t
+    long[p][0] := r
+    long[p][1] := adr
+    long[p][2] := t
+    net.udpSend(u, ip, port, p, 12)
+
+
+PRI tcpEcho(id) | s, n, p
+  p := @buf + id * LINE
+  repeat
+    s := net.tcpAccept(7, net.FOREVER)
+    repeat while (n := net.tcpRecv(s, p, LINE, 60_000)) > 0
+      net.tcpSend(s, p, n)
+    net.tcpClose(s)
+
+
+PRI udpEcho(id) | u, n, ip, port, p
+  p := @buf + id * LINE
+  u := net.udpOpen(7)
+  repeat
+    n, ip, port := net.udpRecv(u, p, LINE, net.FOREVER)
+    net.udpSend(u, ip, port, p, n <# LINE)
+
+
+' ------------------------------------------------------------- net_dhcp.spin2 with a stand-in for stack and server
+
+PRI dhcpCheck() | p, step
+  p := dhcp.service(@"x")
+  long[p][net.S_SEND]    := @fakeSend
+  long[p][net.S_SETADDR] := @fakeSet
+  long[p][net.S_LINK]    := @fakeLink
+  long[p][net.S_MAC]     := @fakeMac
+  bytefill(@mac, 2, 6)
+  sentLen := 0
+  repeat step from 1 to 2                                 ' DISCOVER -> OFFER, REQUEST -> ACK
+    dhcp.tick()
+    ifnot asksFor(6)
+      bad += 10_000
+    if dhcp.dnsServer() <> 0
+      bad += 10_000
+    reply(step == 1 ? 2 : 5)
+  if dhcp.dnsServer() <> net.ip4(10, 9, 8, 7) || gotIp <> net.ip4(10, 0, 0, 5)
+    bad += 100_000
+
+
+PRI asksFor(code) : yes | i, n
+' Is the code in option 55?
+  i := @sent + 240
+  repeat while byte[i] <> 255
+    if byte[i] == 55
+      repeat n from 1 to byte[i + 1]
+        if byte[i + 1 + n] == code
+          yes := true
+    i += byte[i + 1] + 2
+
+
+PRI reply(kind) | p
+  p := @sent
+  byte[p] := 2
+  long[p + 16] := endianl(net.ip4(10, 0, 0, 5))
+  p += 240
+  bytemove(p, @options, @optionsEnd - @options)
+  byte[p + 2] := kind
+  dhcp.packet(@sent, 300, net.ip4(10, 0, 0, 1), 67)
+
+
+PUB fakeSend(sport, ip, port, p, n, hops) : r
+  bytemove(@sent, p, n)
+  sentLen := n
+
+PUB fakeSet(ip, mask, gw) : r
+  gotIp := ip
+
+PUB fakeLink() : up
+  return true
+
+PUB fakeMac() : p
+  return @mac
+
+DAT
+options       byte      53, 1, 0
+              byte      54, 4, 10, 0, 0, 1
+              byte      6, 8, 10, 9, 8, 7, 10, 9, 8, 6          ' two DNS servers
+              byte      51, 4, 0, 0, 14, 16
+              byte      255
+optionsEnd    byte      0

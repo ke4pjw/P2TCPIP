@@ -1,0 +1,53 @@
+{Spin2_v55}
+'' Finds a web server by its name and gets its page.  Address and DNS server come from DHCP (usually your router).
+'' Compile with debug on to see the messages.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+CON
+  _clkfreq = 300_000_000
+  PHY_BASE = 0                          ' first pin of the Ethernet board, a multiple of 8
+
+OBJ
+  eth  : "../eth_lan8720"               ' the driver for your Ethernet chip
+  net  : "../p2_tcpip"
+  dhcp : "../net_dhcp"
+  dns  : "../net_dns"
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]       ' memory for 4 TCP and 4 UDP sockets
+  byte  line[100]
+
+
+PUB main() | r, ip
+  eth.setPins(PHY_BASE)
+  r := net.start(eth.driver(), @netMem, 0, 0, 0)        ' 0 = no address yet
+  if r < 0
+    debug("Ethernet did not start, error ", sdec_(r))
+    repeat
+  net.addService(dhcp.service(@"p2demo"))
+  net.addService(dns.service(0))
+  dns.serverFrom(@dhcp.dnsServer)       ' with a fixed address, use this instead: dns.service(net.ip4(192,168,1,1))
+
+  repeat while net.waitReady(10_000) < 0
+    debug("Still waiting for an address")
+
+  r, ip := dns.lookup(@"example.com", 10_000)
+  if r < 0
+    debug("Name not found, error ", sdec_(r))           ' -1 no answer, -12 no such name, -13 no DNS server
+  else
+    debug("example.com is ", udec_(ip.byte[3]), ".", udec_(ip.byte[2]), ".", udec_(ip.byte[1]), ".", udec_(ip.byte[0]))
+    getPage(ip)
+  repeat
+
+
+PRI getPage(ip) | s, count
+  s := net.tcpConnect(ip, 80, 5000)
+  if s < 0
+    debug("No connection, error ", sdec_(s))
+    return
+  net.tcpSendStr(s, @\"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+  count := 0
+  repeat while net.tcpRecvLine(s, @line, 100, 5000) >= 0 && count++ < 10
+    debug(zstr_(@line))
+  net.tcpClose(s)

@@ -1,0 +1,32 @@
+{Spin2_v55}
+'' Web page with a WIZnet W6100 on SPI: open http://192.168.1.50/ in a browser.
+'' The page shows two live values.  The web server itself is in web_server.spin2 and does not depend on the chip.
+'' Compile with debug on to see the messages.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+CON
+  _clkfreq = 300_000_000
+  SCK = 16, CS = 17, MOSI = 18, MISO = 19, RESET = 23   ' the chip's pins; RESET = -1 if it is not connected
+
+OBJ
+  eth : "../eth_wiznet"                 ' the driver for your Ethernet chip
+  net : "../p2_tcpip"
+  web : "web_server"                    ' the application
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]       ' memory for 4 TCP and 4 UDP sockets
+
+DAT
+myMac byte  $02, $50, $32, $61, $00, $01        ' begins with 02: chosen by us.  Different for each board on your network
+
+
+PUB main() | r
+  eth.setPins(CS, SCK, MOSI, MISO, RESET)
+  net.setMac(@myMac)                    ' WIZnet chips have no MAC address of their own
+  r := net.start(eth.driver(), @netMem, net.ip4(192,168,1,50), net.ip4(255,255,255,0), net.ip4(192,168,1,1))
+  if r < 0
+    debug("Ethernet did not start, error ", sdec_(r))
+    repeat
+
+  web.run(80)

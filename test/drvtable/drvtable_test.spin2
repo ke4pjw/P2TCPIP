@@ -1,0 +1,111 @@
+{Spin2_v55}
+'' Step 1 of DESIGN.md.  Uses no pins except the debug serial port.
+''   1. Two objects that declare the stack share one copy of its data
+''   2. Driver methods called through a table work, from this cog and from another one, and what they cost
+''   3. Data copied with bytemove is in hub RAM before the counter written after it
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+CON
+  _clkfreq = 300_000_000
+  ROUNDS   = 20_000
+  RING     = 256
+  TEST_MS  = 10_000
+  STK      = 128
+
+OBJ
+  eth   : "fake_driver"
+  net   : "fake_stack"
+  other : "other_user"
+
+VAR
+  long  stk1[STK], stk2[STK]
+  long  wr, rd, stopIt
+  byte  ringBuf[RING], src[64], dst[64]
+
+PUB main() | d, e, c, w, direct, t, fails
+  fails := 0
+
+  if net.dataAddr() <> other.dataAddr()
+    fails++
+  debug("1 shared data: ", uhex_long(net.dataAddr()), uhex_long(other.dataAddr()))
+
+  net.setDriver(eth.driver())
+  direct := runDirect(ROUNDS)
+  debug("2 direct calls, this cog:   clocks per round ", udec_(direct / ROUNDS))
+
+  net.run(ROUNDS)
+  fails += check(string("2 table calls, this cog"), cogid())
+
+  w := cogspin(NEWCOG, net.run(ROUNDS), @stk1)
+  t := getms()
+  waitms(1)
+  repeat
+    d, e, c := net.result()
+  until d || getms() - t > 5000
+  fails += check(string("2 table calls, other cog"), w)
+
+  fails += ordering()
+
+  debug("FAILURES ", udec_(fails))
+  debug(DEBUG_END_SESSION)
+  repeat
+
+PRI check(pName, wantCog) : bad | d, e, c, g, s, cg
+' 120 = 1 + 2 + .. + 15, the sum of one test frame
+  d, e, c := net.result()
+  g, s, cg := eth.state()
+  bad := (d && e == 0 && g == ROUNDS && s == ROUNDS * 120 && cg == wantCog) ? 0 : 1
+  debug(zstr_(pName), ": clocks per round ", udec_(c / ROUNDS), " errors ", udec_(e), " rounds ", udec_(g), " cog ", udec_(cg), " bad ", udec_(bad))
+
+PRI runDirect(n) : c | i, p, len, t, x[15]
+  repeat i from 0 to 14
+    x[i] := i + 1
+  eth.start()
+  t := getct()
+  repeat i from 0 to n - 1
+    p, len := eth.rxFrame()
+    if len <> 60 + (i & 15)
+      debug("direct call wrong")
+    eth.rxDone()
+    eth.tx(@x, 60)
+  c := getct() - t
+
+PRI pattern(pos) : v
+' Differs from the byte that was in the same place one lap earlier
+  return (pos + pos >> 8) & $FF
+
+PRI ordering() : bad | t, w, n, i, blocks, wrong
+  wr := rd := stopIt := 0
+  w := cogspin(NEWCOG, writer(), @stk2)
+  t := getms()
+  blocks := wrong := 0
+  repeat while getms() - t < TEST_MS
+    n := wr - rd
+    if n
+      i := ringBuf[(rd + n - 1) & (RING - 1)]           ' newest byte first: the likeliest to be late
+      if i <> pattern(rd + n - 1)
+        wrong++
+      bytemove(@dst, @ringBuf + (rd & (RING - 1)), n <# RING - (rd & (RING - 1)) <# 64)
+      if dst[0] <> pattern(rd)
+        wrong++
+      rd += n
+      blocks++
+  stopIt := true
+  waitms(10)
+  cogstop(w)
+  debug("3 data before counter: blocks ", udec_(blocks), " wrong ", udec_(wrong))
+  return (wrong == 0 && blocks > 1000) ? 0 : 1
+
+PRI writer() | n, i, k, pos
+  repeat until stopIt
+    n := 1 + (getrnd() & 63)
+    repeat i from 0 to n - 1
+      src[i] := pattern(wr + i)
+    repeat while RING - (wr - rd) < n
+      if stopIt
+        return
+    pos := wr & (RING - 1)
+    k := n <# RING - pos
+    bytemove(@ringBuf + pos, @src, k)
+    bytemove(@ringBuf, @src + k, n - k)
+    wr += n

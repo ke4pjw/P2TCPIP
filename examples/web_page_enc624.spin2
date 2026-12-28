@@ -1,0 +1,28 @@
+{Spin2_v55}
+'' Web page with an ENC624J600: open http://192.168.1.50/ in a browser.
+'' The page shows two live values.  The web server itself is in web_server.spin2 and does not depend on the chip.
+'' Compile with debug on to see the messages.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+CON
+  _clkfreq = 300_000_000
+  CS = 8, SCK = 9, SI = 10, SO = 11     ' the chip's four SPI pins
+
+OBJ
+  eth : "../eth_enc624j600"             ' the driver for your Ethernet chip
+  net : "../p2_tcpip"
+  web : "web_server"                    ' the application
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]       ' memory for 4 TCP and 4 UDP sockets
+
+
+PUB main() | r
+  eth.setPins(CS, SCK, SI, SO)
+  r := net.start(eth.driver(), @netMem, net.ip4(192,168,1,50), net.ip4(255,255,255,0), net.ip4(192,168,1,1))
+  if r < 0
+    debug("Ethernet did not start, error ", sdec_(r))
+    repeat
+
+  web.run(80)

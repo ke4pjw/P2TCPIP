@@ -1,0 +1,32 @@
+{Spin2_v55}
+'' UDP echo: sends every datagram that arrives on port 7 back to where it came from.
+'' Compile with debug on to see the messages.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+CON
+  _clkfreq = 300_000_000
+  PHY_BASE = 0                          ' first pin of the Ethernet board, a multiple of 8
+
+OBJ
+  eth : "../eth_lan8720"                ' the driver for your Ethernet chip
+  net : "../p2_tcpip"
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]       ' memory for 4 TCP and 4 UDP sockets
+  byte  buf[1500]
+
+
+PUB main() | r, u, n, ip, port
+  eth.setPins(PHY_BASE)
+  r := net.start(eth.driver(), @netMem, net.ip4(192,168,1,50), net.ip4(255,255,255,0), net.ip4(192,168,1,1))
+  if r < 0
+    debug("Ethernet did not start, error ", sdec_(r))
+    repeat
+
+  u := net.udpOpen(7)
+  debug("UDP echo is running")
+  repeat
+    n, ip, port := net.udpRecv(u, @buf, 1500, net.FOREVER)
+    repeat while net.udpSend(u, ip, port, @buf, n) == net.E_FULL
+      ' the send queue is full: try again

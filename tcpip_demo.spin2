@@ -1,0 +1,102 @@
+{Spin2_v55}
+'' =================================================================================================
+''  tcpip_demo.spin2 - web server, TCP echo, UDP echo and E1.31 packet counter, all in ONE cog,
+''  plus the network cog and the cog inside the Ethernet driver.  With -D NET_TASK on the command line, or
+''  a call to net.runAsTask(), the stack shares this program's cog and the network cog is not used.
+''  This file sets up the network.  The servers are in demo_servers.spin2 and do not depend on the Ethernet chip.
+''  With -D ENC624 it uses an ENC624J600 on SPI instead of the LAN8720 board, with -D W6100 a
+''  WIZnet W6100 on SPI, with -D W6300 a WIZnet W6300 on quad SPI,
+''  with -D W5500 a WIZnet W5500 on SPI.
+''
+''  Compile with debug enabled to see the messages.  Then try, from a PC:
+''     ping 192.168.1.50
+''     http://192.168.1.50/          (open several tabs)
+''     telnet 192.168.1.50 7         (what you type comes back)
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+CON
+
+  _clkfreq = 300_000_000                ' 200 MHz is the minimum for the receiver cog
+
+  PHY_BASE = 0                          ' first pin of the accessory board, a multiple of 8
+  ENC_CS = 8, ENC_SCK = 9, ENC_SI = 10, ENC_SO = 11     ' pins of the ENC624J600, only for -D ENC624
+  WIZ = 16                              ' first pin of the W6100 board, only for -D W6100
+  WQ  = 32                              ' first pin of the W6300 board, only for -D W6300
+  W5  = 40                              ' first pin of the W5500 board, only for -D W5500
+
+  TCP_SOCKS  = 8                        ' connections, including ones waiting for tcpAccept()
+  UDP_SOCKS  = 4
+  NET_LONGS  = net.BASE_LONGS + TCP_SOCKS * net.TCP_LONGS + UDP_SOCKS * net.UDP_LONGS
+
+OBJ
+
+#ifdef ENC624
+  eth : "eth_enc624j600"
+#elseifdef W6100
+  eth : "eth_wiznet"
+#elseifdef W6300
+  eth : "eth_wiznet"
+#elseifdef W5500
+  eth : "eth_wiznet"
+#else
+  eth : "eth_lan8720"                   ' the driver for your Ethernet chip
+#endif
+  net : "p2_tcpip"
+  app : "demo_servers"                  ' the application
+
+VAR
+
+  long  netMem[NET_LONGS]               ' socket buffers
+
+
+PUB main() | r, mask, gw, t, up, ^byte m, a, b, c, d, e
+
+  mask := net.ip4(255, 255, 255, 0)
+  gw   := net.ip4(192, 168, 1, 1)
+
+  ' with 4 TCP and 4 UDP sockets this would be:  net.start(eth.driver(), @netMem, ip, mask, gw)
+#ifdef ENC624
+  eth.setPins(ENC_CS, ENC_SCK, ENC_SI, ENC_SO)
+#elseifdef W6100
+  eth.setPins(WIZ + 1, WIZ, WIZ + 2, WIZ + 3, WIZ + 7)
+  net.setMac(@wizMac)                   ' WIZnet chips have no MAC address of their own
+#elseifdef W6300
+  eth.setQuadPins(WQ + 4, WQ + 5, WQ, WQ + 7)
+  net.setMac(@wizMac)                   ' WIZnet chips have no MAC address of their own
+#elseifdef W5500
+  eth.setPins(W5, W5 + 1, W5 + 3, W5 + 2, W5 + 5)
+  net.setMac(@wizMac)                   ' WIZnet chips have no MAC address of their own
+#else
+  eth.setPins(PHY_BASE)
+#endif
+#ifdef NET_TASK
+  net.runAsTask()
+#endif
+  r := net.startSized(eth.driver(), @netMem, NET_LONGS, TCP_SOCKS, UDP_SOCKS, net.ip4(192, 168, 1, 50), mask, gw)
+  if r < 0
+    debug("Ethernet did not start: error ", sdec_(r), ".  For -6, check the pins")
+    repeat
+
+  [m] := net.macAddr()
+  debug("MAC ", uhex_byte_array_([m], 6))
+
+  app.start()                           ' its servers are tasks in this cog
+
+  ' the main program is just one more task: keep it short between TASKNEXT()s
+  t := getms()
+  repeat
+    tasknext()
+    if net.linkUp() <> up
+      up := net.linkUp()
+      debug("link ", zstr_(up ? @"up" : @"down"))
+    if getms() - t > 5000
+      t := getms()
+      a, b, c, d, e := net.stats()
+      debug("frames in ", udec_(a), " out ", udec_(b), " bad ", udec_(c), " resent ", udec_(d))
+      a, b, c := net.rxStats()
+      debug("receiver good ", udec_(a), " errors ", udec_(b), " ring full ", udec_(c), " E1.31 ", udec_(app.e131Count()))
+
+
+DAT
+wizMac        byte      $02, $50, $32, $61, $00, $01     ' begins with 02: chosen by us.  Different for each board on your network

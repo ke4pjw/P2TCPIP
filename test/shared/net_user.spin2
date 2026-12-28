@@ -1,0 +1,146 @@
+{Spin2_v55}
+'' Part of shared_test.spin2: uses the running stack from a cog of its own.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+CON
+  STACK = 200                           ' longs per task
+  LINE  = 512                           ' bytes per task
+  TASKS = 6
+  ACCEPT_PORT = 20                      ' all cogs accept on this one
+
+OBJ
+  net : "p2_tcpip"                      ' the same stack as in the main program: no start() here
+
+VAR
+  long  port, tcpPort, cog
+  long  cogStack[STACK]
+  long  stk[TASKS * STACK]
+  long  buf[(TASKS + 1) * LINE / 4]
+
+DAT
+owner         long      0[net.MAX_SOCKS]        ' who has each UDP socket opened by churn()
+opens         long      0[8]                    ' counted for each cog
+clashes       long      0[8]
+none          long      0[8]
+
+
+PUB start(p, tp) : ok
+'' Echo on UDP port p and TCP port tp, take commands on UDP port p + 10
+  port := p
+  tcpPort := tp
+  cog  := cogspin(NEWCOG, run(), @cogStack) + 1
+  return cog <> 0
+
+
+PUB counts(c) : o, x, n
+  return opens[c], clashes[c], none[c]
+
+
+PRI run()
+  net.tcpListen(tcpPort)
+  taskspin(NEWTASK, echo(0, tcpPort), @stk)
+  taskspin(NEWTASK, echo(1, tcpPort), @stk[STACK])
+  taskspin(NEWTASK, echo(2, ACCEPT_PORT), @stk[2 * STACK])
+  taskspin(NEWTASK, echo(3, ACCEPT_PORT), @stk[3 * STACK])
+  taskspin(NEWTASK, udpEcho(4), @stk[4 * STACK])
+  taskspin(NEWTASK, commands(5), @stk[5 * STACK])
+  churn()
+
+
+PRI echo(id, p) | s, n, a
+  a := @buf + id * LINE
+  repeat
+    s := net.tcpAccept(p, net.FOREVER)
+    repeat
+      n := net.tcpRecv(s, a, LINE, 10_000)
+      if n <= 0
+        quit
+      net.tcpSend(s, a, n)
+    net.tcpClose(s)
+
+
+PRI udpEcho(id) | u, n, ip, p, a
+  a := @buf + id * LINE
+  u := net.udpOpen(port)
+  repeat
+    n, ip, p := net.udpRecv(u, a, LINE, net.FOREVER)
+    net.udpSend(u, ip, p, a, n <# LINE)
+
+
+PUB churn() | u, me
+'' Open and close UDP sockets for ever, checking that no socket is given to two users
+  me := cogid()
+  repeat
+    u := net.udpOpen(0)
+    if u < 0
+      none[me]++
+    else
+      opens[me]++
+      if owner[u]
+        clashes[me]++
+      owner[u] := me + 1
+      waitTicks(1 + (getrnd() & 7))
+      if owner[u] <> me + 1
+        clashes[me]++
+      owner[u] := 0
+      net.udpClose(u)
+    waitTicks(1 + (getrnd() & 3))
+
+
+PRI waitTicks(n)
+  repeat n
+    tasknext()
+
+
+PRI commands(id) | u, n, ip, p, a, r, k, full, t
+' long 0: command, long 1 .. 3: arguments.  The answer is 4 longs: long 1 = result, long 2 = ms it took.
+  a := @buf + id * LINE
+  u := net.udpOpen(port + 10)
+  repeat
+    n, ip, p := net.udpRecv(u, a, LINE, net.FOREVER)
+    t := getms()
+    case long[a]
+      1:                                ' connect to the sender, port arg1, and check arg2 blocks of an echo
+        r := client(ip, long[a][1], long[a][2])
+        long[a][1] := r
+      2:                                ' send arg2 datagrams to address arg1, which should be silent
+        full := 0
+        repeat k from 1 to long[a][2]
+          repeat while net.udpSend(u, long[a][1], 9, a, 100) == net.E_FULL
+            full++
+            tasknext()
+        long[a][1] := full
+      3:
+        long[a][1] := net.udpNoRoute()
+      4:                                ' connect to arg1, port arg2, wait arg3 ms: return the error
+        r := net.tcpConnect(long[a][1], long[a][2], long[a][3])
+        if r >= 0
+          net.tcpClose(r)
+        long[a][1] := r
+    long[a][2] := getms() - t
+    repeat while net.udpSend(u, ip, p, a, 16) == net.E_FULL
+      tasknext()
+
+
+PRI client(ip, p, blocks) : r | s, i, k, n, a
+' Returns the number of good blocks, or an error
+  a := @buf + 6 * LINE
+  s := net.tcpConnect(ip, p, 5000)
+  if s < 0
+    return s
+  repeat i from 1 to blocks
+    bytefill(a, i, 256)
+    long[a] := i
+    if net.tcpSend(s, a, 256) <> 256
+      quit
+    bytefill(a, 0, 256)
+    k := 0
+    repeat while k < 256
+      n := net.tcpRecv(s, a + k, 256 - k, 5000)
+      if n <= 0
+        quit
+      k += n
+    if k <> 256 || long[a] <> i || byte[a][4] <> i & 255 || byte[a][255] <> i & 255
+      quit
+    r++
+  net.tcpClose(s)

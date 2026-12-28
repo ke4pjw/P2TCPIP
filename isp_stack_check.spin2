@@ -1,0 +1,241 @@
+'' =========================================================================================
+''
+''   File....... isp_stack_check.spin2
+''   Purpose.... Utility Object Providing Stack-overflow testing
+''   Author..... Stephen M. Moraco
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... Sep 2022
+''   Updated.... 20 Nov 2026
+''
+'' =========================================================================================
+
+CON { ----- TEST Support ----- }
+
+  DO_NOT_WRITE_MARK = $addee5e5
+  NOT_WRITTEN_MARK = $a5a50df0
+
+  #0, TST_UNKNOWN, TST_PASS, TST_FAIL
+
+DAT { read-only literals ONLY -- this object deliberately holds NO mutable state }
+
+' Every method here works on the CALLER's buffer, passed in by pointer. Nothing is
+' remembered between calls, so any number of declarations of this object in one
+' program are equivalent, and any cog may call any method at any time.
+'
+' Scratch values must therefore be method locals, never DAT. Object images
+' de-duplicate, so every declaration shares one DAT region, and a loop variable held in
+' DAT would let two cogs scanning two different stacks concurrently clobber each other's
+' loop index and both come away with a wrong depth, silently. In a stack-measuring
+' instrument that is the worst possible defect: it does not fail, it lies. Keep them
+' method locals.
+    rsltPass        BYTE    "pass",0
+    rsltFail        BYTE    "FAIL",0
+
+PUB null()
+'' This is not a top level object
+
+PUB prepStackForCheck(pStack, nStackLongCt) | pEndStackMark
+'' Fill the stack with sentinel marks and write the overflow guard just past its end
+''
+'' @param pStack - pointer to the stack buffer
+'' @param nStackLongCt - size of the stack in longs
+''
+'' THE CALLER MUST DECLARE ONE SPARE LONG IMMEDIATELY AFTER THE STACK BUFFER. That long
+'' is this object's memory and this method writes DO_NOT_WRITE_MARK into it.
+''
+'' THE GUARD IS THAT ONE LONG. A write that lands past it without touching it (a frame that
+'' reserves longs past the end and does not write the first of them, or a pointer write beyond
+'' the end) leaves it intact, and isStackGuardIntact() still answers TRUE. A consumer that needs
+'' a wider zone adds a byte-fill guard after a spacer long (initByteGuard() and
+'' isByteGuardIntact() below).
+''
+'' *** DO NOT LET THAT SENTINEL SHARE AN ADDRESS WITH ANY OTHER GUARD. *** Two detectors that
+'' demand different values at one address ($addee5e5 here, the fill byte there) cannot both be
+'' satisfied: the last writer wins, and the other detector then reports a broken guard on every
+'' check, on a stack that never overflowed. A consumer that also keeps a byte-fill guard places a
+'' spacer long between the two (micro_sd_fat32_fs.spin2, the DAT comment at 'WORKER COG STACK').
+    pEndStackMark := @LONG[pStack][nStackLongCt]
+    longfill(pStack, NOT_WRITTEN_MARK, nStackLongCt)
+    LONG[pEndStackMark] := DO_NOT_WRITE_MARK
+
+PUB isStackGuardIntact(pStack, nStackLongCt) : bIntact
+'' Report whether the end-of-stack sentinel is still in place -- WITHOUT halting.
+''
+'' @param pStack - pointer to the stack buffer (previously prepared with prepStackForCheck)
+'' @param nStackLongCt - size of the stack in longs
+'' @returns bIntact - TRUE if the guard long still holds DO_NOT_WRITE_MARK
+''
+'' This is the predicate form of checkStack(). It emits nothing and halts nothing, so a
+'' TEST can detect an overflow, score it as a failure, and carry on. It exists because
+'' checkStack() only offers the halting form, and consumers would otherwise each hand-roll
+'' this comparison rather than halt their own run.
+    bIntact := (LONG[pStack][nStackLongCt] == DO_NOT_WRITE_MARK)
+
+PUB checkStack(pStack, nStackLongCt)
+'' Ensure the stack was not exceeded - reports and then HALTS this cog if the guard was overwritten
+''
+'' Use isStackGuardIntact() instead when the caller wants to survive the finding.
+    ifnot isStackGuardIntact(pStack, nStackLongCt)
+        debug("^^^ STACK Overflow! Depth greater than ", udec_(nStackLongCt),  " longs")
+        lockupForAnly()
+
+PUB getStackDepth(pStack, nStackLongCt) : depth | idx
+'' Return number of stack longs used (high-water mark).
+'' Scans DOWNWARD from the top and stops at the deepest long that is no longer a sentinel.
+''
+'' *** THE DIRECTION IS THE WHOLE MEASUREMENT. ***
+'' A Spin2 stack grows FORWARD, so the deepest long ever touched is the high-water mark.
+'' A scan UPWARD from index 0 that stops at the FIRST sentinel equals the
+'' high-water mark ONLY if the used region is perfectly contiguous. Any hole -- a frame
+'' that reserves longs it never writes -- stops an upward scan early and UNDER-REPORTS,
+'' silently, as a plausible number. Scanning downward is never worse: with no holes the
+'' two agree exactly, and with holes only this one is right.
+''
+'' @param pStack - Pointer to stack buffer (previously prepared with prepStackForCheck)
+'' @param nStackLongCt - Size of stack in longs
+'' @returns depth - Number of longs used
+''
+'' *** A RETURN OF nStackLongCt IS A SATURATED READING, NOT A MEASUREMENT. *** It means
+'' the TOPMOST long is no longer a sentinel -- the scan stops there, so it says the stack
+'' reached its last long and cannot say how far past it the cog would have gone. That
+'' happens in TWO cases this object cannot tell apart, because both leave the same memory
+'' behind:
+''    1. the stack overflowed -- every sentinel was consumed;
+''    2. prepStackForCheck() was never called -- the buffer holds zeros, and zero is not
+''       NOT_WRITTEN_MARK, so every long counts as used.
+'' Do not report a saturated value as a depth. Pair it with isStackGuardIntact() (which
+'' distinguishes an overflow) and with a caller-owned "have I prepped this stack" flag
+'' (which distinguishes case 2 -- see micro_sd_fat32_fs's stack_prepped). The object cannot
+'' own that flag: it serves many stacks and holds no per-stack state.
+''
+'' A stack of no longs has a depth of 0, and nothing is read.
+    depth := 0
+    if nStackLongCt < 1                                 ' from -1 to 0 would read the long before the stack
+        return
+    repeat idx from nStackLongCt - 1 to 0
+        if LONG[pStack][idx] <> NOT_WRITTEN_MARK
+            depth := idx + 1
+            quit
+
+PUB reportStackUse(pStack, nStackLongCt) | nUsed
+'' Write stack usage to debug(), for a program read by a person: nothing in this project's
+'' regression or diagnostic programs calls it, and no host tool parses the line.
+    nUsed := getStackDepth(pStack, nStackLongCt)
+    debug("^^^ STACK used ", udec_(nUsed), " of ", udec_(nStackLongCt))
+
+PUB initByteGuard(pGuard, nGuardBytes, guardByte)
+'' Fill a byte-fill guard zone with its sentinel byte.
+''
+'' @param pGuard - pointer to the first guard byte (immediately after the buffer it protects)
+'' @param nGuardBytes - size of the guard zone in bytes
+'' @param guardByte - the sentinel value to fill with (this project uses $CC)
+''
+'' The byte-fill guard is the SECOND, independent overflow detector in this object -- see the
+'' warning on prepStackForCheck(): its sentinel and this one must never share an address.
+    bytefill(pGuard, guardByte, nGuardBytes)
+
+PUB firstCorruptOffset(pGuard, nGuardBytes, guardByte) : offset
+'' Return the offset of the first guard byte that is NOT the sentinel, or -1 if all are intact.
+''
+'' @returns offset - 0..nGuardBytes-1 of the first corrupted byte, or -1 when the guard is whole
+''
+'' It is the scan behind isByteGuardIntact(), and returns the offset so a caller can name the
+'' byte. The driver's checkStackGuard() and isp_rt_utilities' checkGuard() keep scans of their
+'' own and do not call it.
+''
+'' A zone of no bytes is no guard: it returns 0, never -1, so a call with nGuardBytes below 1
+'' cannot read as an intact guard.
+    if nGuardBytes < 1                                  ' from 0 to -1 would read the byte before the zone
+        return 0
+    repeat offset from 0 to nGuardBytes - 1
+        if BYTE[pGuard][offset] <> guardByte
+            return offset
+    return -1
+
+PUB isByteGuardIntact(pGuard, nGuardBytes, guardByte) : bIntact
+'' Report whether every byte of a byte-fill guard zone is still the sentinel -- WITHOUT halting.
+''
+'' @returns bIntact - TRUE when the guard zone is whole
+    bIntact := (firstCorruptOffset(pGuard, nGuardBytes, guardByte) == -1)
+
+PUB testReport(pStack, nStackLongCt, pTestId, testStatus) | pResult
+'' Write test pass/fail to debug(), report stack use, check the guard, then HALT this cog if the
+'' test failed or the guard is broken: the cog loops for ever, for a person to read the lines
+'' above. For an interactive program; nothing in this project's regression or diagnostic
+'' programs calls it.
+    pResult := (testStatus == TST_PASS) ? @rsltPass : @rsltFail
+    debug("+++ ---------")
+    debug("+++ TEST [", zstr_(pTestId), "] - ", zstr_(pResult))
+    reportStackUse(pStack, nStackLongCt)
+    checkStack(pStack, nStackLongCt)
+    'dumpStack()
+
+    if testStatus == TST_FAIL
+        lockupForAnly()
+
+PUB dumpStack(pStack, nStackLongCt)
+'' Dump stack memory, the guard long included. For an interactive program; nothing in this
+'' project's regression or diagnostic programs calls it.
+    dbgMemDump(@"TASK Stack", pStack, (nStackLongCt + 1) * 4)
+
+PUB dbgMemDump(pMessage, pBytes, lenBytes) | rowCount, pCurrByte, lastRowByteCount, bytesSoFar
+'' Dump rows of hex values with address preceding. For an interactive program; isp_rt_utilities
+'' has a dump of its own, in another format, and nothing in this project calls this one.
+
+    if pMessage
+        debug("** ", zstr_(pMessage), ":")
+
+    rowCount := lenBytes / 16
+    lastRowByteCount := lenBytes - (rowCount * 16)
+    pCurrByte := pBytes
+    bytesSoFar := 0
+
+    ' emit full lines
+    if rowCount > 0
+        repeat rowCount
+            dbgMemDumpRow(pCurrByte, 16)
+            pCurrByte += 16
+            bytesSoFar += 16
+
+    if  bytesSoFar < lenBytes
+        ' emit last line
+        dbgMemDumpRow(pCurrByte, lastRowByteCount)
+
+PRI dbgMemDumpRow(pBytes, lenBytes)
+' emit address followed by bytes
+    debug(" ", uhex_long_(pBytes), ": ", uhex_byte_array_(pBytes, lenBytes))
+
+PRI lockupForAnly()
+' tell that we are halting then halt (effictivly)
+    debug("---- FAIL - stopping here for Analysis of above ^^^")
+    repeat      ' hold here for now
+
+
+
+CON { license }
+{{
+
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2024 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+ =================================================================================================
+}}

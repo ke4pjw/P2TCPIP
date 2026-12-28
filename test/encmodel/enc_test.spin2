@@ -1,0 +1,99 @@
+{Spin2_v55}
+'' =================================================================================================
+''  enc_test.spin2 - eth_enc624j600.spin2 and the stack, with a model of the chip in place of the chip
+''
+''  Needs only the LAN8720 board.  The model passes the frames on to it.  Echo on port 7, TCP (2) and UDP.
+''  UDP port 9 gives orders, one letter: h half duplex, f full duplex, x a transmission that hangs, n a wrong
+''  "next" address in the ring,
+''  b send a datagram of 1472 bytes (only with -D BIG_FRAMES).
+''
+''     spinc -L . -L test/encmodel -d -r -p COM6 -t test/encmodel/enc_test.spin2          from the project folder
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+CON
+  _clkfreq = 300_000_000
+  LAN_BASE = 0
+  { these four pins are not driven: see enc_model.spin2 }
+  CS = 16, SCK = 17, SI = 18, SO = 19
+  STACK = 200
+  LINE  = 512
+
+OBJ
+#ifdef BIG_FRAMES
+  eth   : "eth_enc624j600"
+#else
+  eth   : "eth_enc624j600" | MAX_FRAME = 1512           ' the LAN8720 behind the model sends no more
+#endif
+  net   : "p2_tcpip"
+  model : "enc_model"
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]
+  long  stk[4 * STACK]
+  long  buf[3 * LINE / 4]
+  long  big[1472 / 4]
+
+
+PUB main() | r, t, a, b, c, d, e, f, u, n, ip, port, i
+  model.pins(CS, SCK, SI, SO)
+  eth.setPins(CS, SCK, SI, SO)
+  eth.setSpeed(2_000_000)
+  r := net.start(eth.driver(), @netMem, 1, 1, 0)
+  debug("start without a chip ", sdec_(r), ", expected ", sdec_(net.E_DRIVER))
+  debug("model ", sdec_(model.start(LAN_BASE)))
+  waitms(20)
+#ifdef NET_TASK
+  net.runAsTask()
+#endif
+  r := net.start(eth.driver(), @netMem, net.ip4(192, 168, 1, 50), net.ip4(255, 255, 255, 0), 0)
+  debug("start ", sdec_(r), " MAC ", uhex_byte_array_(net.macAddr(), 6))
+  net.tcpListen(7)
+  taskspin(NEWTASK, tcpEcho(0), @stk)
+  taskspin(NEWTASK, tcpEcho(1), @stk[STACK])
+  taskspin(NEWTASK, udpEcho(2), @stk[2 * STACK])
+  a := 0
+  repeat i from 0 to 1471
+    big.byte[i] := i * 7
+    a := a * 31 + big.byte[i]
+  debug("sum of the big datagram ", udec_(a))
+  u := net.udpOpen(9)
+  t := getms()
+  repeat
+    n, ip, port := net.udpRecv(u, @a, 1, 100)
+    if n == 1
+      case a & $FF
+        "h": model.setHalf(true)
+        "f": model.setHalf(false)
+        "x": model.setHang()
+        "n": model.setSpoil()
+        "b": net.udpSend(u, ip, port, @big, 1472)
+      debug("order ", uhex_(a & $FF))
+    if getms() - t >= 3000
+      t := getms()
+      a, b := model.errors()
+      debug("rules broken ", udec_(a), " last ", udec_(b), " duplex reg ", uhex_word_(model.reg($42)), " link ", sdec_(net.linkUp()))
+      a, b, c, d, e, f := model.counts()
+      debug("model in ", udec_(a), " out ", udec_(b), " big ", udec_(c), " sum ", udec_(d), " full ", udec_(e), " resets ", udec_(f))
+      a, b, c := net.rxStats()
+      debug("driver good ", udec_(a), " bad ", udec_(b), " full ", udec_(c))
+
+
+PRI tcpEcho(id) | s, n, p
+  p := @buf + id * LINE
+  repeat
+    s := net.tcpAccept(7, net.FOREVER)
+    repeat
+      n := net.tcpRecv(s, p, LINE, 60_000)
+      if n <= 0
+        quit
+      net.tcpSend(s, p, n)
+    net.tcpClose(s)
+
+
+PRI udpEcho(id) | u, n, ip, port, p
+  p := @buf + id * LINE
+  u := net.udpOpen(7)
+  repeat
+    n, ip, port := net.udpRecv(u, p, LINE, net.FOREVER)
+    net.udpSend(u, ip, port, p, n <# LINE)

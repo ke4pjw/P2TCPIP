@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live values</title>
+<link rel="stylesheet" href="/STYLE.CSS">
+</head>
+<body>
+<header><a class="brand" href="/"><img src="/LOGO.SVG" alt="" width="40" height="40">Propeller 2 web server</a>
+<nav><a href="/">Home</a><a href="/TYPES.HTM">File types</a><a href="/TEMPLATE.HTM">Live values</a><a href="/NOTES/">Notes</a></nav></header>
+<main>
+<h1>Live values</h1>
+<p>A file whose name ends in <code>.P2P</code> can show values from the running program. Write the name of the value like this:</p>
+<pre>&lt;p&gt;Running for &lt;%=@UPTIME%&gt;&lt;/p&gt;</pre>
+<p>Give the value that name in the program, once, before the server starts:</p>
+<pre>web.addString(@"UPTIME", @upText)     ' a text
+web.addNumber(@"VISITS", @visits)     ' a long</pre>
+<p>The server looks up the value each time it sends the page. A name it does not know stays on the page as you wrote it, so a typing error is easy to see.</p>
+<h2>Without reloading the page</h2>
+<p>The home page asks for <a href="/LIVE.P2P">LIVE.P2P</a> every two seconds. That file holds only the values, and a short script puts them in place.</p>
+</main>
+<footer>Sent by a Parallax Propeller 2 from its SD card.</footer>
+</body>
+</html>

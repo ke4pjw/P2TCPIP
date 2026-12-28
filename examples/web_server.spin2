@@ -1,0 +1,54 @@
+{Spin2_v55}
+'' A small web server: the application.  It knows sockets, but not which Ethernet chip carries them.
+'' A top program sets up the network and then calls run(): see the web_page programs.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+OBJ
+  net : "../p2_tcpip"                   ' write this path exactly as in the program that uses this file
+
+VAR
+  byte  line[256]
+
+
+PUB run(port) | s, views
+'' Serve pages for ever.  Returns only if the port cannot be opened.  Call it after net.start().
+  ifnot net.tcpListen(port)
+    return
+  debug("Web server is running")
+  views := 0
+  repeat
+    s := net.tcpAccept(port, net.FOREVER)
+    if readRequest(s)
+      views++
+      sendPage(s, views)
+    net.tcpClose(s)                     ' sends what is still waiting, then closes
+
+
+PRI readRequest(s) : ok | n
+' The browser sends some lines of text and then an empty one.  This example ignores what they say.
+  repeat
+    n := net.tcpRecvLine(s, @line, 256, 500)
+  while n > 0
+  return n == 0                         ' below 0: the browser closed, or sent nothing for half a second
+
+
+PRI sendPage(s, views)
+  net.tcpSendStr(s, @\"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n")
+  net.tcpSendStr(s, @"<html><head><title>Propeller 2</title></head><body><h1>Propeller 2</h1>")
+  net.tcpSendStr(s, @"<p>Seconds since start: ")
+  sendDec(s, getsec())
+  net.tcpSendStr(s, @"</p><p>Page views: ")
+  sendDec(s, views)
+  net.tcpSendStr(s, @"</p></body></html>")
+
+
+PRI sendDec(s, v) | byte d[12], i
+' Send a number, 0 or more, as text
+  i := 11
+  d[i] := 0
+  repeat
+    d[--i] := v // 10 + "0"
+    v /= 10
+  while v
+  net.tcpSendStr(s, @d[i])

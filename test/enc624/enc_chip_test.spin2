@@ -1,0 +1,118 @@
+{Spin2_v55}
+'' =================================================================================================
+''  enc_chip_test.spin2 - eth_enc624j600.spin2 and the stack with a real chip
+''
+''  Board: mikroETH 100.  J1, J2, J3 at 0, J4 off, and 10 k from INT# to 3.3 V (both on CN1): without that
+''  resistor the chip starts with its parallel interface.  CN2: CS# P8, SCK P9, MOSI P10, MISO P11.
+''  Echo on port 7, TCP (2 connections) and UDP (up to 1472 bytes).
+''
+''     spinc -L . -d -r -p COM6 -t test/enc624/enc_chip_test.spin2          from the project folder
+''
+''  SPI runs at 2 MHz.  -D FULL_SPEED: as fast as the chip allows.  -D NET_TASK: no extra cog.
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+CON
+  _clkfreq = 300_000_000
+  CS = 8, SCK = 9, SI = 10, SO = 11
+  STACK = 200
+  LINE  = 1472
+
+OBJ
+  eth : "eth_enc624j600"
+  net : "p2_tcpip"
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]
+  long  stk[3 * STACK]
+  long  buf[3 * LINE / 4]
+
+
+PUB main() | r, t, a, b, c
+  eth.setPins(CS, SCK, SI, SO)
+#ifndef FULL_SPEED
+  eth.setSpeed(2_000_000)
+#endif
+#ifdef NET_TASK
+  net.runAsTask()
+#endif
+  r := net.start(eth.driver(), @netMem, net.ip4(192, 168, 1, 50), net.ip4(255, 255, 255, 0), 0)
+  debug("start ", sdec_(r), " MAC ", uhex_byte_array_(net.macAddr(), 6))
+  if r < 0
+    lookAtPins()
+    repeat
+      waitms(1000)
+  net.tcpListen(7)
+  taskspin(NEWTASK, tcpEcho(0), @stk)
+  taskspin(NEWTASK, tcpEcho(1), @stk[STACK])
+  taskspin(NEWTASK, udpEcho(2), @stk[2 * STACK])
+  t := getms()
+  repeat
+    tasknext()
+    if getms() - t >= 2000
+      t := getms()
+      a, b, c := net.rxStats()
+      debug("link ", sdec_(net.linkUp()), " good ", udec_(a), " bad ", udec_(b), " full ", udec_(c))
+
+
+PRI lookAtPins() | a, b
+' No answer: what does the chip's output do?  About 50 kHz.
+  repeat 3
+    a := slow($1234_1622, 4, 0)                         ' write $1234 to EUDAST
+    b := slow($1620, 2, 2)                              ' read it back
+    debug("EUDAST reads ", uhex_word_(b), ", expected $1234")
+    b := slow($1A20, 2, 2)
+    debug("ESTAT reads ", uhex_word_(b))
+  pinh(CS)
+  wrpin(SO, P_HIGH_150K | P_LOW_FLOAT)
+  pinh(SO)
+  waitms(1)
+  a := pinr(SO)
+  wrpin(SO, P_HIGH_FLOAT | P_LOW_150K)
+  pinl(SO)
+  waitms(1)
+  b := pinr(SO)
+  pinclear(SO)
+  debug("MISO, chip not selected: pulled up ", udec_(a), ", pulled down ", udec_(b), " (1 and 0 expected)")
+
+
+PRI slow(cmd, nc, nr) : v | i
+  pinl(SCK)
+  pinl(CS)
+  waitus(10)
+  repeat i from 0 to nc * 8 - 1
+    pinw(SI, (cmd >> ((i & !7) + 7 - (i & 7))) & 1)
+    waitus(10)
+    pinh(SCK)
+    waitus(10)
+    pinl(SCK)
+  if nr
+    repeat i from 0 to nr * 8 - 1
+      waitus(10)
+      pinh(SCK)
+      v |= pinr(SO) << ((i & !7) + 7 - (i & 7))
+      waitus(10)
+      pinl(SCK)
+  waitus(10)
+  pinh(CS)
+  waitus(10)
+
+
+PRI tcpEcho(id) | s, n, p
+  p := @buf + id * LINE
+  repeat
+    s := net.tcpAccept(7, net.FOREVER)
+    repeat
+      n := net.tcpRecv(s, p, LINE, 60_000)
+      if n <= 0
+        quit
+      net.tcpSend(s, p, n)
+    net.tcpClose(s)
+
+
+PRI udpEcho(id) | u, n, ip, port, p
+  p := @buf + id * LINE
+  u := net.udpOpen(7)
+  repeat
+    n, ip, port := net.udpRecv(u, p, LINE, net.FOREVER)
+    net.udpSend(u, ip, port, p, n <# LINE)

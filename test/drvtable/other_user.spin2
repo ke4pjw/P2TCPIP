@@ -1,0 +1,9 @@
+{Spin2_v55}
+'' A second object that declares the same stack
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+OBJ
+  net : "fake_stack"
+
+PUB dataAddr() : p
+  return net.dataAddr()

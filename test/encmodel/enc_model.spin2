@@ -1,0 +1,539 @@
+{Spin2_v55}
+'' =================================================================================================
+''  enc_model.spin2 - a model of the ENC624J600, to test eth_enc624j600.spin2 without the chip
+''
+''  One cog answers the SPI commands as data sheet DS39935C describes them.  Another one plays the Ethernet side and
+''  passes the frames on to the LAN8720 board, so that the driver and the stack can be used over a real cable.
+''
+''  The four SPI lines stay inside the P2: their pins read back their own OUT bits, and the pads float.
+''
+''  Limits: SPI clock up to about 2 MHz at 300 MHz.  Only the commands and registers that a driver needs.
+''  Whatever breaks a rule of the data sheet is counted in errors(), with a code for the last one.
+''  A model written from the same data sheet as the driver cannot show a misreading of that data sheet.
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+
+CON
+  RING_END = $6000
+  LOOP_PIN = P_OUTBIT_A | P_HIGH_FLOAT | P_LOW_FLOAT    ' IN = our own OUT bit, nothing on the pad
+
+OBJ
+  lan : "eth_lan8720"
+
+VAR
+  long  stk[128]
+  long  frame[1536 / 4]
+
+DAT
+              alignl
+' shared with the SPI cog; keep the order
+sh            long
+shCs          long      0
+shSck         long      0
+shSi          long      0
+shSo          long      0
+shRegs        long      0
+shSram        long      0
+shDefs        long      0
+shRst         long      0               ' clocks in 25 us
+shIn          long      0               ' frames put in, taken out
+shOut         long      0
+shTxReq       long      0               ' frames to send, sent
+shTxAck       long      0
+shAbt         long      0               ' frames lost, noticed
+shAbtSeen     long      0
+shRxen        long      0
+shEstatH      long      0
+shErr         long      0
+shErrCode     long      0
+shResets      long      0
+
+regs          byte      0[160]
+' values after a reset
+              alignl
+defs          byte      0[160]
+              alignl
+sram          byte      0[$6000]
+
+nRx           long      0
+nTx           long      0
+nBig          long      0               ' frames that the LAN8720 driver cannot send
+bigLen        long      0
+bigSum        long      0
+half          long      0               ' test: pretend that the link is half duplex
+hang          long      0               ' test: do not finish the next transmission
+spoil         long      0               ' test: give a wrong next address for one frame
+factory       byte      0[8]
+
+
+PUB pins(cs, sck, si, so) | i, p
+'' Cut the four pins off from the outside.  Call this before the driver uses them.
+  repeat i from 0 to 3
+    p := lookupz(i : cs, sck, si, so)
+    pinf(p)
+    wrpin(p, LOOP_PIN)
+    longmove(@shCs + i * 4, @p, 1)
+
+
+PUB start(lanBase) : ok
+'' lanBase = first pin of the LAN8720 board
+  lan.setPins(lanBase)
+  ifnot lan.getMac(@factory)
+    return false
+  setDef($04, $5340)                    ' ERXST
+  setDef($06, $5FFE)
+  setDef($08, $5340)
+  setDef($34, $0059)                    ' ERXFCON
+  setDef($42, $40B2)                    ' MACON2
+  setDef($44, $0012)                    ' MABBIPG
+  setDef($46, $0C12)
+  setDef($48, $370F)
+  setDef($4A, $05EE)
+  setDef($6E, $CB00)                    ' ECON2
+  setDef($74, $2621)                    ' EIDLED
+  bytemove(@defs + $64, @factory, 2)
+  bytemove(@defs + $62, @factory + 2, 2)
+  bytemove(@defs + $60, @factory + 4, 2)
+  bytemove(@regs, @defs, 160)
+  shRegs := @regs
+  shSram := @sram
+  shDefs := @defs
+  shRst  := clkfreq / 40_000
+  shEstatH := $10
+  if cogspin(NEWCOG, cable(), @stk) < 0
+    return false
+  return coginit(COGEXEC_NEW, @spi, @sh) >= 0
+
+
+PUB errors() : n, code
+'' Rules broken by the driver, and a code for the last one: see E_... at the end
+  return shErr, shErrCode
+
+
+PUB counts() : rx, tx, big, sum, full, resets
+  return nRx, nTx, bigLen, bigSum, shAbt, shResets
+
+
+PUB reg(a) : v
+  return regs.word[a >> 1]
+
+
+PUB setHalf(yes)
+  half := yes
+
+PUB setHang()
+  hang := 1
+
+PUB setSpoil()
+  spoil := true
+
+
+PRI setDef(a, v)
+  defs.word[a >> 1] := v
+
+
+PRI cable() | p, n, st, len
+' The Ethernet side
+  lan.start(@factory)
+  repeat
+    if long[@shIn] - long[@shOut] < 0
+      note(20)
+    shEstatH := $10 | (lan.linkUp() ? 1 : 0) | (half ? 0 : 4)
+    if hang == 2 && shTxReq == shTxAck    ' the driver has given up waiting
+      hang := 0
+    if shTxReq <> shTxAck && hang
+      hang := 2
+    elseif shTxReq <> shTxAck
+      st  := reg($00)
+      len := reg($02)
+      if (reg($42) & 1) <> (half ? 0 : 1) || reg($44) <> (half ? $12 : $15)
+        note(21)
+      if len < 14 || st + len > reg($04)
+        note(22)
+      else
+        nTx++
+        bytemove(@frame, @sram + st, len)
+        if len > 1512
+          bigLen := len
+          bigSum := 0
+          repeat n from 42 to len - 1   ' the UDP data
+            bigSum := bigSum * 31 + frame.byte[n]
+        else
+          lan.tx(@frame, len)
+      shTxAck++
+    p, n := lan.rxFrame()
+    if n
+      if shRxen
+        receive(p, n)
+      lan.rxDone()
+
+
+PRI receive(p, n) | st, head, tail, room, need, nxt, v
+  st := reg($34)
+  ifnot (byte[p] & 1) ? st & 3 : (st & 8 && byte[p][0] == regs[$64] && byte[p][1] == regs[$65] && byte[p][2] == regs[$62] && byte[p][3] == regs[$63] && byte[p][4] == regs[$60] && byte[p][5] == regs[$61])
+    return
+  st   := reg($04)
+  head := reg($08)
+  tail := reg($06)
+  room := tail - head
+  if room < 0
+    room += RING_END - st
+  need := (8 + n + 4 + 1) & !1
+  if need >= room || shIn - shOut >= 255
+    shAbt++
+    return
+  nxt := head + need
+  if nxt >= RING_END
+    nxt -= RING_END - st
+  v := spoil ? $0123 : nxt
+  spoil := false
+  head := put(head, @v, 2)
+  v    := n + 4 | $0080_0000            ' length with CRC, "received ok"
+  head := put(head, @v, 4)
+  v    := 0
+  head := put(head, @v, 2)
+  head := put(head, p, n)
+  v    := $C5C5_C5C5                    ' the driver must not pass on the CRC
+  head := put(head, @v, 4)
+  regs.word[$08 >> 1] := nxt
+  nRx++
+  shIn++                                ' last
+
+
+PRI put(at, p, n) : after | k
+' Into the ring
+  k := n <# RING_END - at
+  bytemove(@sram + at, p, k)
+  bytemove(@sram + reg($04), p + k, n - k)
+  after := at + n
+  if after >= RING_END
+    after -= RING_END - reg($04)
+
+
+PRI note(code)
+  shErrCode := code
+  shErr++
+
+
+DAT ' ----------------------------------------------------------------------------------- SPI side ---
+
+              org
+spi           setq    #8-1
+              rdlong  cs, ptra
+              drvl    so
+              getct   tRst
+
+idle          testp   cs                wc
+        if_nc jmp     #idle
+select        testp   cs                wc
+        if_c  jmp     #select
+              getct   t0
+              sub     t0, tRst
+              cmp     t0, rst25         wc      ' too soon after a reset?
+        if_nc jmp     #command
+              cmp     inRst, #1         wz
+        if_z  mov     code, #1
+        if_z  call    #fault
+
+command       mov     inRst, #0
+              mov     o, #$A5
+              call    #byteio
+              cmp     i, #$20           wz
+        if_z  jmp     #rcru
+              cmp     i, #$22           wz
+        if_z  jmp     #wcru
+              cmp     i, #$24           wz
+        if_z  jmp     #bfs
+              cmp     i, #$26           wz
+        if_z  jmp     #bfc
+              cmp     i, #$2A           wz
+        if_z  jmp     #wgp
+              cmp     i, #$2C           wz
+        if_z  jmp     #rrx
+              cmp     i, #$64           wz
+        if_z  jmp     #wrxrdpt
+              cmp     i, #$6C           wz
+        if_z  jmp     #wgpwrpt
+              cmp     i, #$CA           wz
+        if_z  jmp     #ethrst
+              cmp     i, #$CC           wz
+        if_z  jmp     #pktdec
+              cmp     i, #$D4           wz
+        if_z  jmp     #txrts
+              cmp     i, #$E8           wz
+        if_z  wrlong  #1, ptra[14]
+        if_z  jmp     #command
+              cmp     i, #$EA           wz
+        if_z  wrlong  #0, ptra[14]
+        if_z  jmp     #command
+              mov     code, #2                  ' unknown command
+              call    #fault
+              jmp     #idle
+
+ethrst        nop
+              mov     p, pDefs
+              mov     q, pRegs
+              mov     k, #40
+.copy         rdlong  v, p
+              wrlong  v, q
+              add     p, #4
+              add     q, #4
+              djnz    k, #.copy
+              rdlong  v, ptra[8]
+              wrlong  v, ptra[9]                ' no frames
+              rdlong  v, ptra[10]
+              wrlong  v, ptra[11]
+              rdlong  v, ptra[12]
+              wrlong  v, ptra[13]
+              wrlong  #0, ptra[14]
+              rdlong  v, ptra[18]
+              add     v, #1
+              wrlong  v, ptra[18]
+              mov     inRst, #1
+              getct   tRst
+              jmp     #idle
+
+pktdec        rdlong  v, ptra[8]
+              rdlong  k, ptra[9]
+              cmp     v, k              wz
+        if_z  mov     code, #3                  ' nothing to count down
+        if_z  call    #fault
+        if_nz add     k, #1
+        if_nz wrlong  k, ptra[9]
+              jmp     #command
+
+txrts         rdlong  v, ptra[10]
+              rdlong  k, ptra[11]
+              cmp     v, k              wz
+        if_nz mov     code, #4                  ' still sending
+        if_nz call    #fault
+        if_z  add     v, #1
+        if_z  wrlong  v, ptra[10]
+              jmp     #command
+
+wrxrdpt       call    #byteio
+              mov     rdpt, i
+              call    #byteio
+              shl     i, #8
+              or      rdpt, i
+              jmp     #command
+
+wgpwrpt       call    #byteio
+              mov     wrpt, i
+              call    #byteio
+              shl     i, #8
+              or      wrpt, i
+              jmp     #command
+
+rrx           mov     p, pSram
+              add     p, rdpt
+              rdbyte  o, p
+              call    #byteio
+              add     rdpt, #1
+              cmp     rdpt, ringEnd     wz
+        if_nz jmp     #rrx
+              mov     p, pRegs
+              add     p, #4
+              rdword  rdpt, p
+              jmp     #rrx
+
+wgp           call    #byteio
+              mov     p, pSram
+              add     p, wrpt
+              wrbyte  i, p
+              rdlong  v, ptra[10]               ' not into the frame that is being sent
+              rdlong  k, ptra[11]
+              cmp     v, k              wz
+        if_z  jmp     #.ok
+              rdword  v, pRegs                  ' ETXST
+              cmp     wrpt, v           wc
+        if_c  jmp     #.ok
+              mov     p, pRegs
+              add     p, #2
+              rdword  k, p
+              add     v, k
+              cmp     wrpt, v           wc
+        if_c  mov     code, #5
+        if_c  call    #fault
+.ok           add     wrpt, #1
+              mov     p, pRegs
+              add     p, #4
+              rdword  v, p
+              cmp     wrpt, v           wz      ' the end of the part that is not the ring
+        if_z  mov     wrpt, #0
+              jmp     #wgp
+
+rcru          call    #byteio
+              mov     a, i
+.more         call    #norm
+              mov     p, pRegs
+              add     p, a
+              rdbyte  o, p
+              cmp     a, #$1A           wz
+        if_z  jmp     #.count
+              cmp     a, #$1B           wz
+        if_z  rdlong  o, ptra[15]
+              cmp     a, #$1C           wz
+        if_z  jmp     #.eir
+              cmp     a, #$1E           wz
+        if_z  jmp     #.econ1
+.go           call    #byteio
+              add     a, #1
+              jmp     #.more
+.count        rdlong  o, ptra[8]
+              rdlong  k, ptra[9]
+              sub     o, k
+              jmp     #.go
+.eir          rdlong  o, ptra[12]
+              rdlong  k, ptra[13]
+              cmp     o, k              wz
+              mov     o, #0
+        if_nz mov     o, #2
+              jmp     #.go
+.econ1        rdlong  v, ptra[10]
+              rdlong  k, ptra[11]
+              rdlong  o, ptra[14]
+              cmp     v, k              wz
+        if_nz or      o, #2
+              jmp     #.go
+
+wcru          call    #byteio
+              mov     a, i
+              mov     last, #0
+.more         call    #byteio
+              call    #norm
+              cmp     a, #4             wc      ' ETXST and ETXLEN: not while sending
+        if_nc jmp     #.mac
+              rdlong  v, ptra[10]
+              rdlong  k, ptra[11]
+              cmp     v, k              wz
+        if_nz mov     code, #6
+        if_nz call    #fault
+.mac          cmp     a, #$40           wc      ' MAC registers: low byte, then high byte
+        if_c  jmp     #.store
+              cmp     a, #$6C           wc
+        if_nc jmp     #.store
+              testb   a, #0             wc
+        if_nc mov     last, a
+        if_nc jmp     #.store
+              add     last, #1
+              cmp     last, a           wz
+        if_nz mov     code, #7
+        if_nz call    #fault
+.store        mov     p, pRegs
+              add     p, a
+              wrbyte  i, p
+              cmp     a, #4             wz      ' ERXST sets ERXHEAD as well
+        if_nz cmp     a, #5             wz
+        if_z  add     p, #4
+        if_z  wrbyte  i, p
+              add     a, #1
+              jmp     #.more
+
+bfs           mov     setting, #1
+              jmp     #bits
+bfc           mov     setting, #0
+bits          call    #byteio
+              mov     a, i
+.more         call    #byteio
+              call    #norm
+              cmp     a, #$40           wc
+        if_c  jmp     #.ok
+              cmp     a, #$6C           wc
+        if_c  mov     code, #8                  ' not possible with MAC registers
+        if_c  call    #fault
+.ok           mov     p, pRegs
+              add     p, a
+              rdbyte  v, p
+              tjz     setting, #.clear
+              or      v, i
+              wrbyte  v, p
+              cmp     a, #$6E           wz
+        if_nz jmp     #.next
+              testb   i, #6             wc      ' TXRST ends the transmission
+        if_c  rdlong  v, ptra[10]
+        if_c  wrlong  v, ptra[11]
+              testb   i, #5             wc      ' RXRST stops receiving
+        if_c  wrlong  #0, ptra[14]
+              jmp     #.next
+.clear        andn    v, i
+              wrbyte  v, p
+              cmp     a, #$1C           wz
+        if_nz jmp     #.next
+              testb   i, #1             wc
+        if_c  rdlong  v, ptra[12]
+        if_c  wrlong  v, ptra[13]
+.next         add     a, #1
+              jmp     #.more
+
+' the last 10 addresses of every bank are the same registers
+norm          cmp     a, #$80           wc
+        if_nc ret
+              mov     v, a
+              and     v, #$1F
+              cmp     v, #$16           wc
+        if_nc mov     a, v
+              ret
+
+fault         rdlong  v, ptra[16]
+              add     v, #1
+              wrlong  v, ptra[16]
+              wrlong  code, ptra[17]
+              ret
+
+' Send o and receive i at the same time.  Does not return when CS goes high.
+byteio        shl     o, #24
+              mov     i, #0
+              mov     n, #8
+.low          testp   sck               wc
+        if_nc jmp     #.drive
+              testp   cs                wc
+        if_nc jmp     #.low
+              jmp     #idle
+.drive        shl     o, #1             wc
+              drvc    so
+.high         testp   sck               wc
+        if_c  jmp     #.sample
+              testp   cs                wc
+        if_nc jmp     #.high
+              cmp     n, #8             wz      ' in the middle of a byte?
+        if_nz mov     code, #9
+        if_nz call    #fault
+              jmp     #idle
+.sample       testp   si                wc
+              rcl     i, #1
+              djnz    n, #.low
+              ret
+
+ringEnd       long    $6000
+rdpt          long    0
+wrpt          long    0
+inRst         long    0
+
+cs            res     1
+sck           res     1
+si            res     1
+so            res     1
+pRegs         res     1
+pSram         res     1
+pDefs         res     1
+rst25         res     1
+tRst          res     1
+t0            res     1
+i             res     1
+o             res     1
+n             res     1
+a             res     1
+p             res     1
+q             res     1
+v             res     1
+k             res     1
+code          res     1
+last          res     1
+setting       res     1
+
+{ Codes: 1 used within 25 us of a reset, 2 unknown command, 3 PKTDEC without a frame, 4 TXRTS while sending,
+  5 writing into the frame being sent, 6 ETXST/ETXLEN changed while sending, 7 MAC register not written as low then
+  high byte, 8 bit command on a MAC register, 9 CS raised within a byte, 20 more frames released than received,
+  21 duplex or gap not set to match the link, 22 bad ETXST/ETXLEN }

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Propeller 2 web server</title>
+<link rel="stylesheet" href="/STYLE.CSS">
+</head>
+<body>
+<header><a class="brand" href="/"><img src="/LOGO.SVG" alt="" width="40" height="40">Propeller 2 web server</a>
+<nav><a href="/">Home</a><a href="/TYPES.HTM">File types</a><a href="/TEMPLATE.HTM">Live values</a><a href="/NOTES/">Notes</a></nav></header>
+<main>
+<section class="hero">
+<div>
+<h1><%=@GREETING%></h1>
+<p>This page came from an SD card. A Propeller 2 read it, filled in the values below and sent it to you, while the same chip looked after its own network connection.</p>
+<dl class="live">
+<div><dt>Name</dt><dd><%=@HOSTNAME%>.local</dd></div>
+<div><dt>Address</dt><dd><%=@IPADDRESS%></dd></div>
+<div><dt>Running for</dt><dd id="uptime"><%=@UPTIME%></dd></div>
+<div><dt>Files sent</dt><dd id="visits"><%=@VISITS%></dd></div>
+<div><dt>Clock</dt><dd><%=@MEGAHERTZ%> MHz</dd></div>
+</dl>
+</div>
+<img src="/CHIP.SVG" alt="The Propeller 2 chip, with eight cogs around one hub" width="400" height="400">
+</section>
+<h2>Who does what</h2>
+<p>The Propeller 2 has eight processors, called cogs. They share 512 KB of memory through the hub.</p>
+<table>
+<tr><th>Cog</th><th>Work</th></tr>
+<tr><td>Program</td><td>Your own code, and six web server tasks that take turns</td></tr>
+<tr><td>Network</td><td>TCP, UDP, and the services that get the address and announce the name</td></tr>
+<tr><td>Ethernet driver</td><td>Talks to the Ethernet chip; one cog or two, depending on the chip</td></tr>
+<tr><td>SD driver</td><td>Reads the files</td></tr>
+<tr><td>The rest</td><td>Free for your project</td></tr>
+</table>
+</main>
+<footer>Sent by a Parallax Propeller 2 from its SD card.</footer>
+<script src="/LIVE.JS"></script>
+</body>
+</html>

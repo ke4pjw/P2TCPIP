@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="P2">
+<rect width="64" height="64" rx="12" fill="#1d2326"/>
+<path d="M32 32C20 26 9 20 7 9c12 0 22 10 25 23zM32 32c12 6 23 12 25 23-12 0-22-10-25-23z" fill="#2f7f86"/>
+<text x="32" y="42" font-family="Consolas,Menlo,monospace" font-size="29" font-weight="700" text-anchor="middle" fill="#fff">P2</text>
+</svg>

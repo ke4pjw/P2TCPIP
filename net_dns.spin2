@@ -1,0 +1,286 @@
+{Spin2_v55}
+'' =================================================================================================
+''  net_dns.spin2 - finds the IP address that belongs to a name, such as example.com
+''
+''     net.addService(dns.service(net.ip4(192,168,1,1)))  ' the address of your DNS server
+''     r, ip := dns.lookup(@"example.com", 5000)          ' waits up to 5 seconds
+''
+''  With net_dhcp.spin2, use the DNS server that the network tells us:
+''
+''     net.addService(dns.service(0))
+''     dns.serverFrom(@dhcp.dnsServer)
+''
+''  * lookup() may be called from any cog or task, SLOTS at the same time; more wait for their turn.
+''  * The answers are handled in the network cog, as a service of p2_tcpip.spin2.  Use one of these in a program.
+''
+''  Not included: IPv6, remembering answers, a second DNS server, adding your own domain to a short name, and
+''  names that end in .local.
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+
+CON
+  { errors of lookup(); those above -12 mean the same as in p2_tcpip.spin2 }
+  E_TIMEOUT  = -1                       ' no answer in time
+  E_STATE    = -10                      ' not added with addService() yet
+  E_NOADDR   = -11                      ' we have no IP address yet
+  E_NAME     = -12                      ' no such name, no IPv4 address for it, or not a possible name
+  E_NOSERVER = -13                      ' we do not know a DNS server
+  E_SERVER   = -14                      ' the DNS server has a problem
+  FOREVER    = -1                       ' for ms: wait as long as it takes
+
+  SLOTS       = 4                       ' lookups at the same time
+  SERVER_PORT = 53
+  T_A         = 1
+  C_IN        = 1
+  HEAD        = 12                      ' bytes before the question
+  WIRE_MAX    = 255                     ' longest name as it is sent
+  M_ROOM      = 272                     ' HEAD, name, type and class, in whole longs
+  MAX_RECORDS = 16                      ' in one answer.  Together with the next line this keeps packet() below 200 us
+  MAX_LABELS  = 30                      ' parts of names in one answer
+  CRC_POLY    = $EDB8_8320
+
+  { state of a slot.  The caller of lookup() goes from FREE to WAITING and from DONE to FREE, the network the rest }
+  #0, FREE, CLAIMED, WAITING, DONE
+
+  { the table for addService(): must match S_... in p2_tcpip.spin2 }
+  #0, S_PORT, S_PACKET, S_TICK, S_SEND, S_ADDRESS, S_SETADDR, S_LINK, S_MAC, S_LONGS
+
+DAT
+              alignl
+svc           long      0[S_LONGS]
+lockNo        long      -1              ' for claiming a slot
+fixed         long      0               ' DNS server, if the program gave one
+source        long      0               ' method that tells the DNS server, or 0
+slotState     long      0[SLOTS]
+giveUp        long      0[SLOTS]        ' the caller has stopped waiting; the network then frees the slot
+result        long      0[SLOTS]        ' network: 0 or an error
+found         long      0[SLOTS]        ' network: IP address
+asked         long      0[SLOTS]        ' caller: the server that must answer
+msgLen        long      0[SLOTS]
+msgCrc        long      0[SLOTS]        ' of the question
+msgs          long      0[SLOTS * M_ROOM / 4]
+
+
+PUB service(serverIp) : p
+'' serverIp = your DNS server, or 0: see useServer() and serverFrom().  Give the result to net.addService().
+  if lockNo < 0
+    lockNo := locknew()
+  longfill(@slotState, FREE, SLOTS)
+  longfill(@giveUp, 0, SLOTS)
+  fixed  := serverIp
+  source := 0
+  svc[S_SEND]   := 0
+  svc[S_PORT]   := 32768 + (getrnd() & $3FFF)   ' hard to guess; the stack chooses its own ports above these
+  svc[S_PACKET] := @packet
+  svc[S_TICK]   := @tick
+  return @svc
+
+
+PUB useServer(serverIp)
+'' Use this DNS server from now on
+  source := 0
+  fixed  := serverIp
+
+
+PUB serverFrom(method)
+'' Ask this method for the DNS server before each lookup: serverFrom(@dhcp.dnsServer)
+  source := method
+
+
+PUB lookup(pName, ms) : r, ip | n, s, m, f, srv, t, sendAt, gap, mask, gw
+'' Find the IP address of a name.  Waits up to ms milliseconds, or FOREVER.  r = 0 and the address, or r < 0, an error.
+'' Look at r, not at ip: many addresses are negative numbers.  "192.168.1.5" is accepted too, without asking.
+  r, ip := numeric(pName)
+  if r
+    return 0, ip
+  if svc[S_SEND] == 0 || lockNo < 0
+    return E_STATE, 0
+  if nameLen(pName) == 0
+    return E_NAME, 0
+
+  t := getms()
+  repeat while (s := claim()) < 0       ' all slots in use: wait for one
+    if ms <> FOREVER && getms() - t >= ms
+      return E_TIMEOUT, 0
+    tasknext()
+
+  m := @msgs + s * M_ROOM
+  n := putQuestion(m, pName)
+  msgLen[s] := n
+  msgCrc[s] := getcrc(m + HEAD, CRC_POLY, n - HEAD)
+  giveUp[s] := false
+  asked[s]  := 0
+  slotState[s] := WAITING               ' last: the network may now use the slot
+
+  sendAt := t := getms()
+  gap := 1000
+  repeat
+    if slotState[s] == DONE
+      r  := result[s]
+      ip := found[s]
+      slotState[s] := FREE              ' last: somebody else may take it
+      return
+    if getms() - sendAt >= 0
+      f := svc[S_ADDRESS]
+      ip, mask, gw := f():3
+      f   := source
+      srv := f ? 0 : fixed
+      if f
+        srv := f():1
+      if ip == 0 || srv == 0
+        r := ip == 0 ? E_NOADDR : E_NOSERVER
+        quit
+      asked[s] := srv
+      f := svc[S_SEND]
+      if f(svc[S_PORT], srv, SERVER_PORT, m, n, 64):1 >= 0
+        sendAt := getms() + gap         ' ask again after 1, 2, 4, 4 ... seconds
+        gap    := gap * 2 <# 4000
+      else
+        sendAt := getms() + 10          ' the send queue is full
+    if ms <> FOREVER && getms() - t >= ms
+      r := E_TIMEOUT
+      quit
+    tasknext()
+  giveUp[s] := true                     ' an answer may be coming in right now, so the network frees the slot
+  return r, 0
+
+
+' ================================================================ called by the stack: never wait here ==
+
+PUB tick() | i
+  repeat i from 0 to SLOTS - 1
+    if giveUp[i]
+      giveUp[i]    := false
+      slotState[i] := FREE              ' last
+
+
+PUB packet(p, n, fromIp, fromPort) | i, s, pos, count, kind, class, size, labels, ip
+  if n < HEAD || fromPort <> SERVER_PORT || byte[p + 2] & $80 == 0 || word[p + 4] <> $0100      ' one question
+    return
+  s := -1
+  repeat i from 0 to SLOTS - 1
+    if slotState[i] == WAITING && asked[i] == fromIp && word[@msgs + i * M_ROOM] == word[p]
+      s := i
+  if s < 0
+    return
+  pos := msgLen[s]                      ' the answer must repeat our question
+  if n < pos
+    return
+  if getcrc(p + HEAD, CRC_POLY, pos - HEAD) <> msgCrc[s]
+    return
+
+  if kind := byte[p + 3] & 15
+    finish(s, kind == 3 ? E_NAME : E_SERVER, 0)
+    return
+  count  := endianw(word[p + 6])
+  labels := 0
+  repeat i from 1 to MAX_RECORDS
+    if i > count                        ' nothing there, or the rest did not fit into the message
+      finish(s, byte[p + 2] & 2 ? E_SERVER : E_NAME, 0)
+      return
+    repeat                              ' skip the name of the record
+      if pos >= n || ++labels > MAX_LABELS
+        return
+      size := byte[p + pos++]
+      if size >= $C0                    ' the rest of the name is somewhere else
+        pos++
+        quit
+      if size == 0
+        quit
+      pos += size
+    if pos + 10 > n
+      return
+    kind  := endianw(word[p + pos])
+    class := endianw(word[p + pos + 2])
+    size  := endianw(word[p + pos + 8])
+    pos   += 10
+    if pos + size > n
+      return
+    if kind == T_A && class == C_IN && size == 4        ' other names on the way to this one (CNAME) do not matter
+      ip := endianl(long[p + pos])
+      finish(s, ip ? 0 : E_NAME, ip)
+      return
+    pos += size
+  finish(s, E_SERVER, 0)
+
+
+' ===================================================================================================
+
+PRI finish(s, r, ip)
+  result[s]    := r
+  found[s]     := ip
+  slotState[s] := DONE                  ' last: the caller now goes on
+
+
+PRI claim() : s | i
+' Hold the lock without TASKNEXT(): a lock belongs to a cog
+  s := -1
+  repeat until locktry(lockNo)
+  repeat i from 0 to SLOTS - 1
+    if slotState[i] == FREE
+      slotState[i] := CLAIMED
+      s := i
+      quit
+  lockrel(lockNo)
+
+
+PRI nameLen(pName) : n | c, k
+' Length of a possible name without a dot at the end, or 0
+  k := 0
+  repeat while c := byte[pName][n]
+    if c == "."
+      if k == 0
+        return 0                        ' empty part
+      k := 0
+      if byte[pName][n + 1] == 0
+        quit                            ' a dot at the end is allowed
+    elseif c <= " " || c > "~" || ++k > 63
+      return 0
+    if ++n > WIRE_MAX - 2
+      return 0
+
+
+PRI putQuestion(m, pName) : n | i, c, q, len
+  len := nameLen(pName)
+  longfill(m, 0, HEAD / 4)
+  word[m]     := getrnd()               ' number of this question
+  byte[m + 2] := 1                      ' please ask other servers for us
+  byte[m + 5] := 1                      ' one question
+  q := m + HEAD                         ' where the length of the present part goes
+  n := HEAD + 1
+  byte[q] := 0
+  repeat i from 1 to len
+    c := byte[pName][i - 1]
+    if c == "."
+      q := m + n
+      byte[q] := 0
+    else
+      byte[m + n] := c
+      byte[q]++
+    n++
+  byte[m + n++] := 0
+  byte[m + n++] := 0
+  byte[m + n++] := T_A
+  byte[m + n++] := 0
+  byte[m + n++] := C_IN
+
+
+PRI numeric(pName) : yes, ip | c, v, digits, parts
+' Is this an address such as 192.168.1.5?
+  v := digits := parts := 0
+  repeat
+    c := byte[pName++]
+    if c >= "0" && c <= "9" && digits < 3
+      v := v * 10 + c - "0"
+      digits++
+    elseif (c == "." || c == 0) && digits && v <= 255
+      ip := ip << 8 | v
+      v  := digits := 0
+      parts++
+      if c == 0
+        return parts == 4, ip
+      if parts == 4
+        return false, 0
+    else
+      return false, 0

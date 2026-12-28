@@ -1,0 +1,10 @@
+# Compiler output
+*.bin
+*.binary
+*.lst
+
+# Python
+__pycache__/
+
+# Claude Code per-machine settings
+.claude/settings.local.json

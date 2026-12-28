@@ -1,0 +1,610 @@
+{Spin2_v55}
+'' =================================================================================================
+''  eth_lan8720.spin2 - raw Ethernet frame driver for ManAtWork's LAN8720 PHY accessory board
+''
+''  * Uses TWO cogs, which start() creates: the receiver, and the sender, which also reads the link status and
+''    the MAC address.  One cog cannot do both: each needs the cog's only hub FIFO, and together they need
+''    more clocks than there are.  The other methods only exchange frames with these cogs through hub RAM.
+''  * Give driver() to the stack's start().  The stack then calls the methods in that table, all from
+''    one cog.  A program itself only needs setPins() and driver().
+''  * Receive goes into a ring of RX_BUFS buffers; frames not addressed to us are dropped in the
+''    receiver cog (broadcast and multicast are always passed on).
+''
+''  The RMII receive/transmit method and smart pin set-up are derived from EthPhy_RMII.spin2,
+''  Copyright (c) Nicolas Benezan (ManAtWork), by way of Jesse Burt's lan8720-spin, Copyright 2023 Jesse Burt.
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see end of file.
+'' =================================================================================================
+
+CON
+
+  { method table for the stack: keep in step with p2_tcpip.spin2 }
+  DRV_VERSION = $4554_4801              ' "ETH", version 1
+  #0, D_VERSION, D_MAXFRAME, D_GETMAC, D_START, D_RXFRAME, D_RXDONE, D_TX, D_LINKUP, D_STATS, D_LONGS
+
+  MAX_FRAME = 1512                      ' largest frame tx() can send, without CRC: whole longs only
+
+  { pin offsets from the base pin (base must be a multiple of 8) }
+  P_MDC   = 0                           ' also SCL of the MAC address EEPROM
+  P_TXEN  = 1
+  P_TXD0  = 2                           ' also MDIO
+  P_TXD1  = 3                           ' also SDA of the MAC address EEPROM
+  P_CLK   = 4                           ' 50 MHz reference clock from the PHY
+  P_CRS   = 5
+  P_RXD0  = 6
+  P_RXD1  = 7
+
+  RX_BUFS = 16                          ' receive buffers, MUST be a power of 2
+  RX_SIZE = 1536                        ' bytes per buffer: long length, then the frame
+  TX_BUFS = 4                           ' frames waiting to be sent, MUST be a power of 2
+  TX_SIZE = 1536                        ' bytes for each of them
+  STACK   = 128                         ' longs for the sender cog
+  RX_LONGS = 381                        ' most longs accepted per frame (1524 bytes incl. CRC)
+
+  M_TXEN  = P_SYNC_TX | P_SYNC_IO | P_OE | P_PLUS3_B
+  M_TXD0  = P_SYNC_TX | P_SYNC_IO | P_OE | P_PLUS2_B
+  M_TXD1  = P_SYNC_TX | P_SYNC_IO | P_OE | P_PLUS1_B
+
+  #1, CMD_MAC, CMD_START                ' orders for the sender cog
+
+VAR
+
+  { shared: who writes it }
+  long  cog, txCog                      ' cog + 1, 0 = none.  cog, the receiver: sender cog.  txCog: stack's side
+  long  request, answer, macPtr         ' stack's side gives an order in request; the sender cog answers and clears it
+  long  txPut, txGet                    ' frames queued: stack's side; frames sent: sender cog
+  long  txLen[TX_BUFS]
+  long  linkBits, working               ' sender cog
+  long  txq[TX_BUFS * TX_SIZE / 4]
+
+  { settings, made before start() }
+  long  base
+
+  { only for the sender cog }
+  long  phy, linkMs
+  long  stk[STACK]
+
+  long  rxbuf[RX_BUFS * RX_SIZE / 4]
+
+DAT
+              alignl
+' mailbox shared with the receiver cog.  The receiver writes rxPut/rxErr, the stack's side writes rxGet.
+rxPut         long      0               ' frames received
+rxGet         long      0               ' frames released
+rxErr         long      0               ' bad CRC / preamble / oversize
+rxFull        long      0               ' times the receiver found the ring full
+rxBase        long      0               ' address of the ring
+rxMac         long      0, 0            ' our MAC address, 6 bytes
+
+drvTable      long      0[D_LONGS]
+
+
+PUB setPins(basePin)
+'' Set the first pin of the board, a multiple of 8.  Call this before the stack's start().
+  base := basePin
+
+
+PUB driver() : p
+'' Address of the method table for the stack's start()
+  drvTable[D_VERSION]  := DRV_VERSION
+  drvTable[D_MAXFRAME] := MAX_FRAME
+  drvTable[D_GETMAC]   := @getMac
+  drvTable[D_START]    := @start
+  drvTable[D_RXFRAME]  := @rxFrame
+  drvTable[D_RXDONE]   := @rxDone
+  drvTable[D_TX]       := @tx
+  drvTable[D_LINKUP]   := @linkUp
+  drvTable[D_STATS]    := @stats
+  return @drvTable
+
+
+PUB getMac(pMac) : ok
+'' Read the factory MAC address from the board's EEPROM into 6 bytes at pMac.  False if no EEPROM answers.
+  return order(CMD_MAC, pMac)
+
+
+PUB start(pMac) : ok
+'' Start the driver.  pMac points to 6 bytes.  False if no PHY answers or two cogs are not free.
+  return order(CMD_START, pMac)
+
+
+PUB stop()
+  if txCog
+    cogstop(txCog - 1)                  ' first: only this cog starts the receiver
+    txCog := 0
+  if cog
+    cogstop(cog - 1)
+    cog := 0
+  working := false
+
+
+PUB rxFrame() : p, len
+'' Oldest received frame, without CRC.  len = 0 if there is none.  Call rxDone() to release it.
+  if rxPut <> rxGet
+    p := rxBase + (rxGet & (RX_BUFS - 1)) * RX_SIZE
+    len := long[p] - 4
+    p += 4
+
+
+PUB rxDone()
+  rxGet++
+
+
+PUB tx(p, len) | i, t
+'' Queue one frame, at most MAX_FRAME bytes without CRC.  Returns when p can be used again.  Waits only when all
+'' transmit buffers are full.
+  t := getms()
+  repeat while txPut - txGet >= TX_BUFS
+    if getms() - t > 100                ' far longer than the sender cog can take: it has stopped
+      return
+  i   := txPut & (TX_BUFS - 1)
+  len <#= MAX_FRAME
+  bytemove(@txq + i * TX_SIZE, p, len)
+  txLen[i] := len
+  txPut++                               ' last: the sender cog now takes it
+
+
+PUB linkUp() : up
+  return (linkBits & 4) <> 0 && linkBits <> $FFFF
+
+
+PUB stats() : good, bad, full
+  return rxPut, rxErr, rxFull
+
+
+PRI order(what, pMac) : ok
+' Let the sender cog do something and wait for the answer.  Creates the cog if there is none.
+  if working                            ' started before: begin again
+    stop()
+  ifnot txCog
+    request := 0
+    txCog   := cogspin(NEWCOG, run(), @stk) + 1
+    ifnot txCog
+      return false
+  macPtr  := pMac
+  request := what
+  repeat while request
+  ifnot ok := answer
+    stop()
+
+
+' ======================================================================================== sender cog ==
+' Everything below runs in it, except the receiver.  Only this cog uses the transmit, MDIO and EEPROM pins.
+
+PRI run() | c, i
+  repeat until working
+    if c := request
+      if c == CMD_MAC                   ' not with "? :", which would call both
+        answer := readMac(macPtr)
+      else
+        answer := setUp(macPtr)
+      working := c == CMD_START && answer
+      request := 0                      ' last: the other side now goes on
+  repeat
+    if txPut <> txGet
+      i := txGet & (TX_BUFS - 1)
+      sendFrame(@txq + i * TX_SIZE, txLen[i])
+      txGet++                           ' its buffer is free again
+    elseif getms() - linkMs >= 500
+      checkLink()
+    if getms() - linkMs >= 1000         ' also when there is always something to send
+      checkLink()
+
+
+PRI checkLink()
+' MDIO shares a pin with the transmit data, so this never runs while a frame goes out
+  linkMs := getms()
+  mdioRead(1)                           ' link-down is latched, so read twice
+  linkBits := mdioRead(1)
+
+
+PRI setUp(pMac) : ok
+  rxPut := rxGet := rxErr := rxFull := 0
+  txPut := txGet := 0
+  rxBase := @rxbuf
+  bytemove(@rxMac, pMac, 6)
+
+  pinl(base + P_MDC)
+  txPins()
+
+  phy := findPhy()
+  if phy < 0
+    return false
+  mdioWrite(4, $0101)                   ' advertise 100 Mb/s full duplex only
+  mdioWrite(0, $3300)                   ' auto-negotiate, restart
+  linkBits := 0
+  linkMs := getms()
+
+  pClk  := base + P_CLK
+  pCrs  := base + P_CRS
+  pRx0  := base + P_RXD0
+  pRx1  := base + P_RXD1
+  ipg   := clkfreq / 3_125_000          ' 32 bit times = 320 ns
+  cog := coginit(COGEXEC_NEW, @rxEntry, @rxPut) + 1
+  return cog <> 0
+
+
+PRI sendFrame(p, len) | fcs, txd0, txd1, enb, n, p0, p1, pe, pins, pol, gap
+' Send one frame and wait until it has left (6 us .. 122 us).  A short frame, or one that is not whole longs, is
+' padded in its buffer.
+  p0   := base + P_TXD0
+  p1   := base + P_TXD1
+  pe   := base + P_TXEN
+  pins := pe | 2 << 6
+  n    := ((len + 3) & !3) #> 60          ' whole longs
+  bytefill(p + len, 0, n - len)
+  n    >>= 2
+  gap  := clkfreq / 1_000_000
+  org
+              waitx   gap                       ' inter-packet gap
+              rdfast  #0, p
+              mov     pol, ##$EDB88320
+              neg     fcs, #1
+              mov     txd0, #%001 << 6
+              or      txd0, p0
+              setse1  txd0                      ' event: transmit buffer empty
+              mov     enb, #0
+              mov     txd0, #0
+              call    #.now                     ' prime shift registers while in reset
+              dirh    pins
+              neg     enb, #1
+              mov     txd0, ##$5555_5555
+              call    #.now                     ' preamble
+              mov     txd0, ##$D555_5555
+              call    #.send                    ' preamble + start of frame
+.loop         rflong  txd0
+              mov     txd1, txd0
+              rev     txd1
+              setq    txd1
+              rep     #1, #8
+              crcnib  fcs, pol
+              call    #.send
+              djnz    n, #.loop
+              not     txd0, fcs
+              call    #.send
+              mov     enb, #0
+              mov     txd0, #0
+              call    #.send                    ' zeros behind the CRC drop TXEN
+              waitse1
+              dirl    pins
+              jmp     #.done
+
+.send         waitse1
+.now          splitw  txd0
+              getword txd1, txd0, #1
+              wypin   txd0, p0
+              wypin   txd1, p1
+        _ret_ wypin   enb, pe
+.done
+  end
+
+
+PRI readMac(pMac) : ok | a, i, b
+' The board's EEPROM is a 24AA02E48 or 24AA025E48
+  repeat a from $A0 to $AE step 2
+    i2cStart()
+    if i2cWrite(a)
+      i2cWrite($FA)
+      i2cStart()
+      i2cWrite(a | 1)
+      b := $FF
+      repeat i from 0 to 5
+        byte[pMac][i] := i2cRead(i < 5)
+        b &= byte[pMac][i]
+      i2cStop()
+      ok := b <> $FF && (byte[pMac] & 1) == 0
+      quit
+    i2cStop()
+  pinclear(base + P_TXD1)
+  pinl(base + P_MDC)
+
+
+' ---------------------------------------------------------------------------------- pins / MDIO --
+
+PRI txPins() | p
+  p := base + P_TXEN
+  pinclear(p addpins 2)
+  wrpin(base + P_TXEN, M_TXEN)
+  wrpin(base + P_TXD0, M_TXD0)
+  wrpin(base + P_TXD1, M_TXD1)
+  wxpin(p addpins 2, 15)                ' 16 bit continuous mode
+  wypin(p addpins 2, 0)
+
+
+PRI findPhy() : a | id
+  repeat a from 0 to 31
+    phy := a
+    id := mdioRead(2)
+    if id <> $FFFF && id <> 0
+      return a
+  return -1
+
+
+PRI mdioRead(r) : v
+  v := mdio(%0110 << 28 | phy << 23 | r << 18, 14)
+
+
+PRI mdioWrite(r, v)
+  mdio(%0101 << 28 | phy << 23 | r << 18 | %10 << 16 | v, 32)
+
+
+PRI mdio(cmd, nout) : v | pd, pc, t, m, i
+' 32 ones, then 32 clocks of which the first nout bits are driven.  MDIO shares TXD0.
+  pd := base + P_TXD0
+  pc := base + P_MDC
+  t  := clkfreq / 4_000_000             ' 2 MHz
+  m  := M_TXD0
+  org
+              fltl    pd
+              wrpin   #0, pd
+              drvl    pc
+              drvh    pd
+              rep     @.pre, #32
+              waitx   t
+              drvh    pc
+              waitx   t
+              drvl    pc
+.pre
+              mov     i, #32
+.bit          cmp     nout, #0          wz
+        if_z  fltl    pd
+        if_nz sub     nout, #1
+              rol     cmd, #1           wc
+        if_nz drvc    pd
+              waitx   t
+              testp   pd                wc      ' PHY data is valid before the rising edge
+              rcl     v, #1
+              drvh    pc
+              waitx   t
+              drvl    pc
+              djnz    i, #.bit
+              fltl    pd
+              wrpin   m, pd                     ' back to transmit data
+              wxpin   #15, pd
+              wypin   #0, pd
+              zerox   v, #15
+  end
+
+
+' ---------------------------------------------------------------------------- I2C (MAC EEPROM) ---
+
+PRI i2cWait()
+  waitus(3)
+
+PRI i2cStart()
+  wrpin(base + P_TXD1, P_HIGH_15K)      ' pull-up in case the board has none
+  pinh(base + P_TXD1)
+  i2cWait()
+  pinh(base + P_MDC)
+  i2cWait()
+  pinclear(base + P_TXD1)
+  pinl(base + P_TXD1)
+  i2cWait()
+  pinl(base + P_MDC)
+  i2cWait()
+
+PRI i2cStop()
+  pinl(base + P_TXD1)
+  i2cWait()
+  pinh(base + P_MDC)
+  i2cWait()
+  release()
+  i2cWait()
+
+PRI release()
+  wrpin(base + P_TXD1, P_HIGH_15K)
+  pinh(base + P_TXD1)
+
+PRI drive0()
+  wrpin(base + P_TXD1, 0)
+  pinl(base + P_TXD1)
+
+PRI i2cBit(b) : r
+  if b
+    release()
+  else
+    drive0()
+  i2cWait()
+  pinh(base + P_MDC)
+  i2cWait()
+  r := pinread(base + P_TXD1)
+  pinl(base + P_MDC)
+  i2cWait()
+
+PRI i2cWrite(v) : ack | i
+  repeat i from 7 to 0
+    i2cBit(v.[i])
+  ack := i2cBit(1) == 0
+
+PRI i2cRead(more) : v
+  repeat 8
+    v := v << 1 | i2cBit(1)
+  i2cBit(not more)
+
+
+DAT ' ------------------------------------------------------------------------------ receiver cog ---
+
+              org
+
+rxEntry       add     ptra, #16                 ' fetch ring address and MAC
+              rdlong  ring, ptra++
+              rdlong  mac0, ptra++
+              rdlong  mac1, ptra
+              sub     ptra, #24                 ' ptra = @rxPut
+              zerox   mac1, #15
+
+              mov     pAll, pCrs
+              or      pAll, #2 << 6
+              fltl    pAll
+              fltl    pClk
+              wrpin   mClk, pClk
+              wrpin   mRx0, pRx0
+              wrpin   mRx1, pRx1
+              wrpin   mCrs, pCrs
+              wxpin   #15, pAll                 ' 16 bit pairs
+              mov     d0, #%110 << 6
+              or      d0, pClk
+              setse1  d0                        ' event: CRS_DV high (seen on the clock pin)
+              mov     d0, #%001 << 6
+              or      d0, pRx0
+              setse2  d0                        ' event: 16 bit pairs received
+
+rxMain        rdlong  d0, ptra[1]
+              subr    d0, putCnt
+              cmp     d0, #RX_BUFS      wc
+        if_c  jmp     #.room
+              add     fullCnt, #1
+              wrlong  fullCnt, ptra[3]
+.wait         rdlong  d0, ptra[1]
+              subr    d0, putCnt
+              cmp     d0, #RX_BUFS      wc
+        if_nc jmp     #.wait
+              testp   pClk              wc      ' never start in the middle of a frame
+        if_c  jmp     #$-1
+.room         mov     buf, putCnt
+              and     buf, #RX_BUFS - 1
+              mul     buf, ##RX_SIZE
+              add     buf, ring
+              wrfast  #0, buf
+              wflong  #0                        ' room for the length
+              neg     crc, #1
+              pollse2
+              pollse1
+              waitse1                           ' start of a frame
+              dirh    pAll
+
+' CRS_DV rises asynchronously: 16 pairs hold a few zeros, then preamble.  Work out how many extra
+' pairs to clock in so that the next word is exactly the end of preamble + start of frame.
+              waitse2
+              rdpin   d0, pRx0
+              rev     d0
+              getword d0, d0, #0
+              encod   d1, d0            wc
+        if_nc jmp     #rxBad
+              subr    d1, #30
+              wxpin   d1, pAll
+              waitse2
+              rdpin   d0, pRx0
+              rdpin   d1, pRx1
+              cmp     d0, sfdEven       wz
+        if_z  cmp     d1, sfdOdd        wz
+              wxpin   #15, pAll
+        if_nz jmp     #rxBad
+
+              mov     cnt, ##RX_LONGS
+              mov     f0, #0
+              mov     idx, #0
+rxLoop        waitse2
+              rdpin   d0, pRx0
+              rdpin   d1, pRx1
+              rdpin   dv, pCrs
+              shr     d0, #16
+              setword d1, d0, #0
+              mergew  d1
+              wflong  d1
+              cmp     idx, #2           wc      ' keep the first two longs for the address filter
+        if_c  altd    idx, #f0
+        if_c  mov     0-0, d1
+              add     idx, #1
+              rev     d1
+              tjnf    dv, #rxLast               ' CRS_DV not high throughout: end of frame
+              setq    d1
+              rep     #1, #8
+              crcnib  crc, poly
+              djnz    cnt, #rxLoop
+              jmp     #rxBad                    ' oversize
+
+rxLast        subr    cnt, ##RX_LONGS
+              shl     cnt, #2                   ' bytes so far
+              encod   d0, dv
+              sub     d0, #14
+              shr     d0, #2                    ' 0..3 more bytes
+              add     cnt, d0
+              shl     d0, #1            wz
+        if_nz setq    d1
+        if_nz rep     #1, d0
+        if_nz crcnib  crc, poly
+              cmp     crc, goodCrc      wz
+        if_nz jmp     #rxBad
+
+              testb   f0, #0            wc      ' broadcast / multicast?
+        if_c  jmp     #.keep
+              cmp     f0, mac0          wz
+              zerox   f1, #15
+        if_z  cmp     f1, mac1          wz
+        if_nz jmp     #rxNext                   ' not for us
+.keep         rdfast  #0, buf                   ' flush the FIFO to hub before publishing
+              wrlong  cnt, buf
+              add     putCnt, #1
+              wrlong  putCnt, ptra
+
+' The CRC was good, so the frame is over.  Do not wait in .idle: the gap is only 960 ns, and if the
+' next frame has already begun, .idle waits until that one is over too and it is lost.
+rxNext        dirl    pAll
+              jmp     #rxMain
+
+rxBad         add     errCnt, #1
+              wrlong  errCnt, ptra[2]
+rxEnd         dirl    pAll
+.idle         getct   d0                        ' wait for the inter-packet gap
+              add     d0, ipg
+              setq    d0
+              waitse1                   wc
+        if_nc jmp     #.idle
+              jmp     #rxMain
+
+' ManAtWork's trick: the clock pin is both the shift clock (Schmitt trigger) and, through IN, a
+' plain view of CRS_DV, so CRS_DV itself can be a smart pin.
+mClk          long      P_SCHMITT_A | P_SYNC_IO | P_PLUS1_A
+mCrs          long      P_SYNC_RX | P_SYNC_IO | P_MINUS1_B
+mRx0          long      P_SYNC_RX | P_SYNC_IO | P_MINUS2_B
+mRx1          long      P_SYNC_RX | P_SYNC_IO | P_MINUS3_B
+poly          long      $EDB88320
+goodCrc       long      $DEBB20E3
+sfdEven       long      $FFFFFFFF
+sfdOdd        long      $80000000
+putCnt        long      0
+errCnt        long      0
+fullCnt       long      0
+pClk          long      0
+pCrs          long      0
+pRx0          long      0
+pRx1          long      0
+ipg           long      0
+f0            long      0
+f1            long      0
+
+ring          res       1
+mac0          res       1
+mac1          res       1
+pAll          res       1
+buf           res       1
+d0            res       1
+d1            res       1
+dv            res       1
+crc           res       1
+cnt           res       1
+idx           res       1
+
+{
+ MIT License
+
+ Copyright (c) 2026 Terry E. Trapp, KE4PJW
+ Copyright 2023 Jesse Burt
+ Copyright (c) Nicolas Benezan (ManAtWork)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+ associated documentation files (the "Software"), to deal in the Software without restriction,
+ including without limitation the rights to use, copy, modify, merge, publish, distribute,
+ sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all copies or
+ substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+ NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+ OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+}

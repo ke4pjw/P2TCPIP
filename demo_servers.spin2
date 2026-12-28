@@ -1,0 +1,96 @@
+{Spin2_v55}
+'' =================================================================================================
+''  demo_servers.spin2 - the application part of tcpip_demo.spin2: web server, TCP echo, UDP echo and
+''  E1.31 packet counter.  It knows sockets, but not which Ethernet chip carries them.
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+CON
+
+  WEB_TASKS  = 3                        ' one task per connection served at the same time
+  ECHO_TASKS = 2
+  STACK      = 160                      ' longs per task
+  LINE       = 512                      ' bytes per task
+
+OBJ
+
+  net : "p2_tcpip"                      ' write this path exactly as in the program that uses this file
+
+VAR
+
+  long  stk[(WEB_TASKS + ECHO_TASKS + 1) * STACK]
+  long  buf[(WEB_TASKS + ECHO_TASKS + 1) * LINE / 4]
+  long  hits, e131Packets, e131Bytes
+
+
+PUB start() | i
+'' Start the servers as tasks in the caller's cog.  Call it after the stack's start().
+  net.tcpListen(80)
+  net.tcpListen(7)
+  repeat i from 0 to WEB_TASKS - 1
+    taskspin(NEWTASK, webTask(i), @stk[i * STACK])
+  repeat i from WEB_TASKS to WEB_TASKS + ECHO_TASKS - 1
+    taskspin(NEWTASK, echoTask(i), @stk[i * STACK])
+  taskspin(NEWTASK, udpTask(i), @stk[i * STACK])
+
+  net.udpHandler(net.udpOpen(5568), @onE131)      ' no task needed: called directly for each packet
+
+
+PUB e131Count() : n
+'' E1.31 packets received so far
+  return e131Packets
+
+
+PUB onE131(pData, n, fromIp, fromPort)
+' Runs inside the network cog or task.  pData points into the receive ring: use it now, do not keep it.
+  e131Packets++
+  e131Bytes += n
+
+
+PRI webTask(id) | s, n, p
+' Looks like it blocks, but every wait lets the other tasks run
+  p := @buf + id * LINE
+  repeat
+    s := net.tcpAccept(80, net.FOREVER)
+    n := net.tcpRecvLine(s, p, LINE, 5000)              ' request line
+    repeat while n > 0
+      n := net.tcpRecvLine(s, p, LINE, 5000)            ' headers up to the empty line
+    if n == 0
+      hits++
+      net.tcpSendStr(s, @\"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n")
+      net.tcpSendStr(s, @"<html><body><h1>Propeller 2</h1><p>Page views: ")
+      sendDec(s, hits)
+      net.tcpSendStr(s, @"</p><p>Served by task ")
+      sendDec(s, taskid())
+      net.tcpSendStr(s, @"</p></body></html>")
+    net.tcpClose(s)
+
+
+PRI echoTask(id) | s, n, p
+  p := @buf + id * LINE
+  repeat
+    s := net.tcpAccept(7, net.FOREVER)
+    repeat
+      n := net.tcpRecv(s, p, LINE, 60_000)
+      if n <= 0                                         ' closed, reset or idle for a minute
+        quit
+      net.tcpSend(s, p, n)
+    net.tcpClose(s)
+
+
+PRI udpTask(id) | u, n, ip, port, p
+  p := @buf + id * LINE
+  u := net.udpOpen(7)
+  repeat
+    n, ip, port := net.udpRecv(u, p, LINE, net.FOREVER)
+    net.udpSend(u, ip, port, p, n <# LINE)
+
+
+PRI sendDec(s, v) | byte d[12], i
+  i := 11
+  d[i] := 0
+  repeat
+    d[--i] := v // 10 + "0"
+    v /= 10
+  while v
+  net.tcpSendStr(s, @d[i])

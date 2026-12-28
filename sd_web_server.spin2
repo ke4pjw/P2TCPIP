@@ -1,0 +1,101 @@
+{Spin2_v55}
+'' =================================================================================================
+''  sd_web_server.spin2 - web server for the files on an SD card
+''
+''  Copy the contents of the folder sdcard to an SD card (FAT32), put it into the P2 Edge, load this program and
+''  open http://p2web.local/ in a browser.  The network gives us the address (DHCP).
+''
+''  Cogs: this program with all its server tasks, the network, the SD driver, and the Ethernet driver
+''  (one cog, or two for the LAN8720).
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+
+CON
+  _clkfreq = 300_000_000
+  PHY_BASE = 0                          ' first pin of the Ethernet board, a multiple of 8
+
+  SD_CS    = 60                         ' SD socket of the P2 Edge
+  SD_MOSI  = 59
+  SD_MISO  = 58
+  SD_SCK   = 61
+
+  HTTP_PORT = 80
+  TCP_SOCKS = 8                         ' more than web.WEB_TASKS, so that a few browsers can wait their turn
+  UDP_SOCKS = 1
+  NET_LONGS = net.BASE_LONGS + TCP_SOCKS * net.TCP_LONGS + UDP_SOCKS * net.UDP_LONGS
+
+OBJ
+  eth  : "eth_lan8720"                  ' the driver for your Ethernet chip
+  net  : "p2_tcpip"
+  dhcp : "net_dhcp"
+  mdns : "net_mdns"
+  web  : "http_files"
+  str  : "jm_strings"
+  num  : "jm_nstr"
+
+VAR
+  long  netMem[NET_LONGS]
+  long  uptime, visits, megahertz       ' numbers for the pages
+  byte  ipText[16], upText[24]          ' texts for the pages
+
+DAT
+hostName      byte      "p2web", 0
+greeting      byte      "Hello from the Propeller 2", 0
+
+
+PUB main() | r, retryAt, updated
+  ' Another Ethernet chip: change the driver in OBJ to eth_wiznet or eth_enc624j600, and this line as in
+  ' examples/web_page_....spin2.  WIZnet chips also need net.setMac() here.
+  eth.setPins(PHY_BASE)
+  r := net.startSized(eth.driver(), @netMem, NET_LONGS, TCP_SOCKS, UDP_SOCKS, 0, 0, 0)
+  if r < 0
+    debug("Ethernet did not start, error ", sdec_(r), " (-6: check driver, pins and setMac)")
+    repeat
+  net.addService(dhcp.service(@hostName))
+  net.addService(mdns.service(@hostName))
+
+  ' What the .P2P files can show: <%=@GREETING%> and so on
+  megahertz := clkfreq / 1_000_000
+  web.addString(@"GREETING", @greeting)
+  web.addString(@"HOSTNAME", @hostName)
+  web.addString(@"IPADDRESS", @ipText)
+  web.addString(@"UPTIME", @upText)
+  web.addNumber(@"SECONDS", @uptime)
+  web.addNumber(@"VISITS", @visits)
+  web.addNumber(@"MEGAHERTZ", @megahertz)
+  update()
+
+  r := web.start(HTTP_PORT, SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  if r < 0
+    debug("Web server: error ", sdec_(r), " (below -100: no port, else the SD card)")
+
+  retryAt := getsec() + 10
+  repeat                                ' your program goes here; keep calling tasknext()
+    tasknext()
+    if getms() - updated >= 100
+      update()
+      updated := getms()
+    if getsec() - retryAt >= 0
+      web.checkCard()                   ' does nothing while the card works
+      retryAt := getsec() + 10
+
+
+PRI update() | ip, mask, gateway, i
+' Bring the values for the pages up to date
+  uptime := getsec()
+  visits := web.hits()
+
+  upText[0] := 0                        ' h:mm:ss
+  str.append_str(@upText, num.dec(uptime / 3600, 0))
+  str.append_str(@upText, @":")
+  str.append_str(@upText, num.dec(uptime / 60 // 60, 2))
+  str.append_str(@upText, @":")
+  str.append_str(@upText, num.dec(uptime // 60, 2))
+
+  ip, mask, gateway := net.address()
+  ipText[0] := 0
+  repeat i from 3 to 0
+    str.append_str(@ipText, num.dec(ip.byte[i], 0))
+    if i
+      str.append_str(@ipText, @".")

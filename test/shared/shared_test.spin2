@@ -1,0 +1,141 @@
+{Spin2_v55}
+'' =================================================================================================
+''  shared_test.spin2 - one stack, used by four cogs at the same time
+''
+''  Cog 0: UDP and TCP echo on port 7, E1.31 counter with a UDP handler.
+''  Three more cogs, net_user.spin2: UDP ports 8, 9 and 10; TCP ports 8, 9 and 9; all also accept on TCP port 20.
+''  All four open and close UDP sockets for ever and count any socket that is given to two users.
+''  The stack has a cog of its own, or with -D NET_TASK it is a task in cog 0.
+''
+''     spinc -L . -d -r -p COM6 -t test/shared/shared_test.spin2          from the project folder
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+CON
+  _clkfreq = 300_000_000
+  PHY_BASE = 0
+  TCP_SOCKS = 16
+  UDP_SOCKS = 14
+  NET_LONGS = net.BASE_LONGS + TCP_SOCKS * net.TCP_LONGS + UDP_SOCKS * net.UDP_LONGS
+  STACK = 200
+  LINE  = 512
+  FILL  = $5AC3_1E77
+
+OBJ
+  eth : "eth_lan8720"
+  net : "p2_tcpip"
+  usr[3] : "net_user"
+
+VAR
+  long  netMem[NET_LONGS]
+  long  stk[4 * STACK]
+  long  buf[3 * LINE / 4]
+  long  e131Packets
+  long  badDrv[net.D_LONGS]
+
+PUB main() | mask, gw, bad, t, k, a, b, c, d, e, o, x, n, up
+  mask := net.ip4(255, 255, 255, 0)
+  gw   := net.ip4(192, 168, 1, 1)
+  bad  := 0
+  eth.setPins(PHY_BASE)
+
+  ' calls that must fail
+  if net.udpOpen(7) <> net.E_STATE || net.tcpAccept(7, 0) <> net.E_STATE || net.tcpListen(7)
+    bad += 1
+  if net.startSized(eth.driver(), @netMem, NET_LONGS - 1, TCP_SOCKS, UDP_SOCKS, 1, mask, gw) <> net.E_MEMORY
+    bad += 10
+  if net.startSized(eth.driver(), @netMem, NET_LONGS, 0, UDP_SOCKS, 1, mask, gw) <> net.E_MEMORY
+    bad += 100
+  if net.start(@mask, @netMem, 1, mask, gw) <> net.E_DRIVER
+    bad += 1000
+
+#ifdef NET_TASK
+  net.runAsTask()
+#else
+  ' the driver fails inside the network cog: that cog must stop, and start() must work afterwards
+  a := cogsFree()
+  longmove(@badDrv, eth.driver(), net.D_LONGS)
+  badDrv[net.D_GETMAC] := @noMac
+  if net.startSized(@badDrv, @netMem, NET_LONGS, TCP_SOCKS, UDP_SOCKS, 1, mask, gw) <> net.E_DRIVER
+    bad += 100000
+  waitms(1)
+  if cogsFree() <> a
+    bad += 1000000
+#endif
+  longfill(@netMem, FILL, net.TASK_LONGS)
+  k := net.startSized(eth.driver(), @netMem, NET_LONGS, TCP_SOCKS, UDP_SOCKS, net.ip4(192, 168, 1, 50), mask, gw)
+  if net.start(eth.driver(), @netMem, 1, mask, gw) <> net.E_STATE
+    bad += 10000
+  debug("start ", sdec_(k), "  wrong error codes ", udec_(bad))
+
+  net.udpHandler(net.udpOpen(5568), @onE131)
+  net.tcpListen(7)
+  net.tcpListen(20)
+  taskspin(NEWTASK, echo(0), @stk)
+  taskspin(NEWTASK, echo(1), @stk[STACK])
+  taskspin(NEWTASK, udpEcho(2), @stk[2 * STACK])
+  taskspin(NEWTASK, churn(), @stk[3 * STACK])
+  k := usr[0].start(8, 8) && usr[1].start(9, 9) && usr[2].start(10, 9)
+  debug("cogs started ", sdec_(k))
+
+  t := getms()
+  repeat
+    tasknext()
+    if net.linkUp() <> up
+      up := net.linkUp()
+      debug("link ", sdec_(up))
+    if getms() - t > 5000
+      t := getms()
+      a, b, c, d, e := net.stats()
+      debug("in ", udec_(a), " out ", udec_(b), " bad ", udec_(c), " resent ", udec_(d), " nosock ", udec_(e), " noroute ", udec_(net.udpNoRoute()))
+      a, b, c := net.rxStats()
+      debug("rx good ", udec_(a), " errors ", udec_(b), " ring full ", udec_(c), " E1.31 ", udec_(e131Packets))
+      a := b := c := 0
+      repeat k from 0 to 7
+        o, x, n := usr[0].counts(k)
+        a += o
+        b += x
+        c += n
+      k := net.TASK_LONGS
+      repeat while k > 0 && netMem[k - 1] == FILL
+        k--
+      debug("opens ", udec_(a), " clashes ", udec_(b), " none free ", udec_(c), "  network stack used ", udec_(k), " of ", udec_(net.TASK_LONGS))
+
+
+PUB noMac(pMac) : ok
+' Stands in for getMac() of a driver that finds no board
+  return false
+
+
+PRI cogsFree() : n | i
+  repeat i from 0 to 7
+    if cogchk(i) == 0
+      n++
+
+
+PUB onE131(pData, n, fromIp, fromPort)
+  e131Packets++
+
+
+PRI churn()
+  usr[0].churn()
+
+
+PRI echo(id) | s, n, p
+  p := @buf + id * LINE
+  repeat
+    s := net.tcpAccept(7, net.FOREVER)
+    repeat
+      n := net.tcpRecv(s, p, LINE, 10_000)
+      if n <= 0
+        quit
+      net.tcpSend(s, p, n)
+    net.tcpClose(s)
+
+
+PRI udpEcho(id) | u, n, ip, port, p
+  p := @buf + id * LINE
+  u := net.udpOpen(7)
+  repeat
+    n, ip, port := net.udpRecv(u, p, LINE, net.FOREVER)
+    net.udpSend(u, ip, port, p, n <# LINE)

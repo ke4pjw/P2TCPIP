@@ -1,0 +1,381 @@
+'' sd_load.spin2 - puts files on the SD card over the P2's programming port
+''
+'' Send-SdFiles.ps1 loads it into the P2's RAM and sends it the files.  Made from Terry E. Trapp, KE4PJW's bench tool SDLoad;
+'' new here: folders, and the SD driver of this project.
+''
+'' Protocol: the PC sends one CR-terminated ASCII line per command. Every reply
+'' line ends with CR LF.
+''   PING                     -> PONG SDLOAD <ver>
+''   LIST                     -> "<name> <size>" for each file in the root, then END
+''   MD5 <name>               -> OK <md5> <size>  |  ERR <reason>
+''   PUT <name> <size> <md5>  -> READY, then for each chunk of up to CHUNK bytes
+''                               the PC sends, K (or ERR <reason>). Finally:
+''                               OK <md5>  |  ERR <reason>
+''   CD <path>                -> OK  |  ERR <reason>.  Go to a folder from the top, such as /PICS; with
+''   MKCD <path>                 MKCD it is created if it is not there (one level)
+''   DEL <name>               -> OK  |  ERR <reason>
+''   BYE                      -> OK BYE. Unmounts the card and stops the driver.
+''
+'' A PUT goes to SDLOAD.TMP first. Its MD5 is checked as it arrives and again
+'' after it is read back from the card, and only then does it replace <name>.
+'' 8.3 names only, in the folder that CD chose. _BOOT_P2.BIX is refused: the firmware
+'' image needs a contiguous file (bug #61), so it goes through the OTA path.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+CON
+  _clkfreq      = 270_000_000
+
+  BAUD          = 921_600                       ' must match Send-SdFiles.ps1
+  CHUNK         = 4096                          ' bytes per acknowledged chunk (multiple of 64)
+  RX_TIMEOUT_MS = 2000                          ' gap between bytes that aborts a PUT
+  LINE_MAX      = 127
+
+  SD_MISO       = 58                            ' SD socket of the P2 Edge
+  SD_MOSI       = 59
+  SD_CS         = 60
+  SD_SCK        = 61
+
+OBJ
+  ser  : "jm_fullduplexserial"
+  sd   : "../micro_sd_fat32_fs"
+  hash : "MD5"
+
+VAR
+  long mounted
+  long argp[4]
+  byte cmdline[LINE_MAX + 1]
+  byte buf[CHUNK]
+  byte h1[16]                                   ' MD5 of the bytes as received
+  byte h2[16]                                   ' MD5 read back from the card
+  byte expect[16]                               ' MD5 the PC sent
+
+DAT
+  version  byte  "1.0", 0
+  tmpname  byte  "SDLOAD.TMP", 0
+  bootname byte  "_BOOT_P2.BIX", 0
+  hexdig   byte  "0123456789abcdef"
+
+PUB main() | r
+  ser.start(ser.PGM_RX, ser.PGM_TX, %0000, BAUD)
+  waitms(100)
+  r := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  mounted := r >= 0
+  ser.str(@"SDLOAD ")
+  ser.str(@version)
+  if mounted
+    ser.str(@" READY")
+  else
+    ser.str(@" NOSD ")
+    ser.dec(r)
+  crlf()
+
+  repeat
+    readline()
+    dispatch(split())
+
+PRI dispatch(argc)
+  if argc == 0
+    return
+  if strcomp(argp[0], @"PING")
+    ser.str(@"PONG SDLOAD ")
+    ser.str(@version)
+    crlf()
+    return
+  if strcomp(argp[0], @"BYE")
+    cmd_bye()
+    return
+  if not mounted
+    err(@"NOSD")
+    return
+  if strcomp(argp[0], @"LIST") && argc == 1
+    cmd_list()
+  elseif strcomp(argp[0], @"MD5") && argc == 2
+    cmd_md5(argp[1])
+  elseif strcomp(argp[0], @"PUT") && argc == 4
+    cmd_put(argp[1], argp[2], argp[3])
+  elseif strcomp(argp[0], @"CD") && argc == 2
+    cmd_cd(argp[1], false)
+  elseif strcomp(argp[0], @"MKCD") && argc == 2
+    cmd_cd(argp[1], true)
+  elseif strcomp(argp[0], @"DEL") && argc == 2
+    cmd_del(argp[1])
+  else
+    err(@"BADCMD")
+
+PRI cmd_list() | dh
+  dh := sd.openDirectory(@".")
+  if dh < 0
+    errcode(@"DIR", dh)
+    return
+  repeat while sd.readDirectoryHandle(dh)
+    if (sd.attributes() & sd.ATTR_DIRECTORY) == 0
+      ser.str(sd.fileName())
+      ser.tx(" ")
+      ser.dec(sd.fileSize())
+      crlf()
+  sd.closeDirectoryHandle(dh)
+  ser.str(@"END")
+  crlf()
+
+PRI cmd_cd(p_path, make) | r
+  if byte[p_path] <> "/" || (byte[p_path + 1] && not validname(p_path + 1))
+    err(@"BADNAME")
+    return
+  r := sd.changeDirectory(@"/")
+  if r >= 0 && byte[p_path + 1]
+    r := sd.changeDirectory(p_path + 1)
+    if r == sd.E_FILE_NOT_FOUND && make
+      r := sd.newDirectory(p_path + 1)
+      if r >= 0
+        r := sd.changeDirectory(p_path + 1)
+  if r < 0
+    errcode(@"CD", r)
+  else
+    ok()
+
+PRI cmd_md5(p_name) | r
+  if not validname(p_name)
+    err(@"BADNAME")
+    return
+  r := filemd5(p_name, @h2)
+  if r < 0
+    errcode(@"OPEN", r)
+    return
+  ser.str(@"OK ")
+  sendhex(@h2)
+  ser.tx(" ")
+  ser.dec(r)
+  crlf()
+
+PRI cmd_del(p_name) | r
+  if not validname(p_name) || strcomp(p_name, @bootname)
+    err(@"BADNAME")
+    return
+  r := sd.deleteFile(p_name)
+  if r < 0
+    errcode(@"DELETE", r)
+  else
+    sd.sync()
+    ok()
+
+PRI cmd_put(p_name, p_size, p_md5) | size, fh, left, n, i, r
+  size := parsedec(p_size)
+  if size < 0
+    err(@"BADSIZE")
+    return
+  if not parsehex(p_md5, @expect)
+    err(@"BADMD5")
+    return
+  if not validname(p_name) || strcomp(p_name, @bootname) || strcomp(p_name, @tmpname)
+    err(@"BADNAME")
+    return
+
+  sd.deleteFile(@tmpname)                       ' left over from an aborted PUT; "not found" is fine
+  fh := sd.createFileNew(@tmpname)
+  if fh < 0
+    errcode(@"CREATE", fh)
+    return
+
+  ser.str(@"READY")
+  crlf()
+  hash.hashStart(@h1)
+  left := size
+  repeat while left > 0
+    n := left <# CHUNK
+    if not getbytes(n)
+      sd.closeFileHandle(fh)
+      sd.deleteFile(@tmpname)
+      drain()
+      err(@"TIMEOUT")
+      return
+    left -= n
+    if left == 0
+      hash.hashFinish(@buf, n, size, @h1)
+    else
+      repeat i from 0 to CHUNK - 64 step 64     ' every chunk but the last is a full CHUNK
+        hash.hashBlock(@buf[i], @h1)
+    r := sd.writeHandle(fh, @buf, n)
+    if r <> n
+      sd.closeFileHandle(fh)
+      sd.deleteFile(@tmpname)
+      errcode(@"WRITE", r)
+      return
+    ser.str(@"K")
+    crlf()
+  if size == 0
+    hash.hashFinish(@buf, 0, 0, @h1)
+
+  r := sd.closeFileHandle(fh)
+  if r < 0
+    sd.deleteFile(@tmpname)
+    errcode(@"CLOSE", r)
+    return
+  if not sameh(@h1, @expect)                    ' damaged on the serial line
+    sd.deleteFile(@tmpname)
+    ser.str(@"ERR XFER ")
+    sendhex(@h1)
+    crlf()
+    return
+  r := filemd5(@tmpname, @h2)                   ' read it back from the card
+  if r <> size || not sameh(@h2, @expect)
+    sd.deleteFile(@tmpname)
+    ser.str(@"ERR VERIFY ")
+    ser.dec(r)
+    crlf()
+    return
+  sd.deleteFile(p_name)                         ' a new file is "not found"; that's fine
+  r := sd.rename(@tmpname, p_name)
+  if r < 0
+    errcode(@"RENAME", r)
+    return
+  sd.sync()
+  ser.str(@"OK ")
+  sendhex(@h2)
+  crlf()
+
+PRI cmd_bye()
+  if mounted
+    sd.unmount()
+    sd.stop()
+    mounted := false
+  ser.str(@"OK BYE")
+  crlf()
+  ser.txflush()
+  repeat                                        ' wait here for a reset or a power cycle
+
+PRI filemd5(p_name, p_h) : total | fh, n, i
+'' MD5 of a file on the card. Returns its size, or a negative error code.
+  fh := sd.openFileRead(p_name)
+  if fh < 0
+    return fh
+  hash.hashStart(p_h)
+  repeat
+    n := sd.readHandle(fh, @buf, CHUNK)
+    if n < 0
+      sd.closeFileHandle(fh)
+      return n
+    total += n
+    if n < CHUNK
+      hash.hashFinish(@buf, n, total, p_h)
+      quit
+    repeat i from 0 to CHUNK - 64 step 64
+      hash.hashBlock(@buf[i], p_h)
+  sd.closeFileHandle(fh)
+
+PRI getbytes(n) : okay | i, c, t, limit
+'' Receive exactly n bytes into buf. False if the line goes quiet for RX_TIMEOUT_MS.
+  limit := clkfreq / 1000 * RX_TIMEOUT_MS
+  t := getct()
+  repeat while i < n
+    c := ser.rxcheck()
+    if c >= 0
+      buf[i++] := c
+      t := getct()
+    elseif getct() - t > limit
+      return false
+  return true
+
+PRI drain()
+'' Discard input until the line has been quiet for 300 ms.
+  repeat until ser.rxtime(300) < 0
+
+PRI readline() | n, c
+  repeat
+    c := ser.rx()
+    if c == 13
+      quit
+    if c <> 10 && n < LINE_MAX
+      cmdline[n++] := c
+  cmdline[n] := 0
+
+PRI split() : argc | i, c, inword
+'' Split cmdline into words at spaces. Pointers go to argp[]. Upper-cases the line.
+  repeat while (c := cmdline[i])
+    if c == " "
+      cmdline[i] := 0
+      inword := false
+    else
+      if c >= "a" && c <= "z"
+        cmdline[i] := c - 32
+      if not inword
+        inword := true
+        if argc < 4
+          argp[argc] := @cmdline[i]
+        argc++
+    i++
+
+PRI validname(p) : okay | i, c, dot, len
+'' An 8.3 name in the root: 1-8 name characters, optionally a dot and 1-3 more.
+  len := strsize(p)
+  if len < 1 || len > 12
+    return false
+  dot := -1
+  repeat i from 0 to len - 1
+    c := byte[p][i]
+    if c == "."
+      if dot >= 0
+        return false
+      dot := i
+    elseif not ((c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_" || c == "-" || c == "~")
+      return false
+  if dot < 0
+    return len <= 8
+  return dot >= 1 && dot <= 8 && (len - dot - 1) >= 1 && (len - dot - 1) <= 3
+
+PRI parsedec(p) : v | c
+  if byte[p] == 0
+    return -1
+  repeat while (c := byte[p++])
+    if c < "0" || c > "9"
+      return -1
+    v := v * 10 + c - "0"
+
+PRI parsehex(p, p_out) : okay | i, hi, lo
+  if strsize(p) <> 32
+    return false
+  repeat i from 0 to 15
+    hi := hexval(byte[p][i * 2])
+    lo := hexval(byte[p][i * 2 + 1])
+    if hi < 0 || lo < 0
+      return false
+    byte[p_out][i] := hi << 4 | lo
+  return true
+
+PRI hexval(c) : v
+  case c
+    "0".."9": v := c - "0"
+    "A".."F": v := c - "A" + 10
+    "a".."f": v := c - "a" + 10
+    other:    v := -1
+
+PRI sameh(pa, pb) : same | i
+  repeat i from 0 to 15
+    if byte[pa][i] <> byte[pb][i]
+      return false
+  return true
+
+PRI sendhex(p) | i
+  repeat i from 0 to 15
+    ser.tx(hexdig[byte[p][i] >> 4])
+    ser.tx(hexdig[byte[p][i] & $F])
+
+PRI ok()
+  ser.str(@"OK")
+  crlf()
+
+PRI err(p_reason)
+  ser.str(@"ERR ")
+  ser.str(p_reason)
+  crlf()
+
+PRI errcode(p_reason, code)
+  ser.str(@"ERR ")
+  ser.str(p_reason)
+  ser.tx(" ")
+  ser.dec(code)
+  crlf()
+
+PRI crlf()
+  ser.tx(13)
+  ser.tx(10)

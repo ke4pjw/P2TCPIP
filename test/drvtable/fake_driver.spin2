@@ -1,0 +1,50 @@
+{Spin2_v55}
+'' Stand-in for an Ethernet driver: same kind of methods, but it touches no pins.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+CON
+  #0, D_VERSION, D_MAXFRAME, D_START, D_RXFRAME, D_RXDONE, D_TX, D_LONGS
+
+VAR
+  long  good, sum, startCog
+  long  frame[378]
+
+DAT
+table   long  0[D_LONGS]
+
+PUB driver() : p
+'' Address of the method table that a stack would be given
+  table[D_VERSION]  := 1
+  table[D_MAXFRAME] := 1512
+  table[D_START]    := @start
+  table[D_RXFRAME]  := @rxFrame
+  table[D_RXDONE]   := @rxDone
+  table[D_TX]       := @tx
+  return @table
+
+PUB start() : ok
+  good := sum := 0
+  startCog := cogid()
+  return true
+
+PUB rxFrame() : p, len
+  return @frame, 60 + (good & 15)
+
+PUB rxDone()
+  good++
+
+PUB tx(p, len) | s, n
+' Inline PASM with the FIFO, like the real transmit method
+  n := len >> 2
+  org
+              rdfast  #0, p
+              mov     s, #0
+              rep     @.end, n
+              rflong  pr0
+              add     s, pr0
+.end
+  end
+  sum += s
+
+PUB state() : nGood, nSum, nCog
+  return good, sum, startCog

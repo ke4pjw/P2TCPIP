@@ -1,0 +1,41 @@
+{Spin2_v55}
+'' No fixed address: gets one from the DHCP server (usually your router), and answers to a name.
+'' Then try, from a PC:  ping p2demo.local
+'' Compile with debug on to see the messages.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+CON
+  _clkfreq = 300_000_000
+  PHY_BASE = 0                          ' first pin of the Ethernet board, a multiple of 8
+
+OBJ
+  eth  : "../eth_lan8720"               ' the driver for your Ethernet chip
+  net  : "../p2_tcpip"
+  dhcp : "../net_dhcp"
+  mdns : "../net_mdns"
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]       ' memory for 4 TCP and 4 UDP sockets
+
+
+PUB main() | r, ip, mask, gateway
+  eth.setPins(PHY_BASE)
+  r := net.start(eth.driver(), @netMem, 0, 0, 0)        ' 0 = no address yet
+  if r < 0
+    debug("Ethernet did not start, error ", sdec_(r))
+    repeat
+  net.addService(dhcp.service(@"p2demo"))
+  net.addService(mdns.service(@"p2demo"))
+
+  repeat while net.waitReady(10_000) < 0
+    debug("Still waiting for an address")
+  ip, mask, gateway := net.address()
+  debug("Address ", udec_(ip.byte[3]), ".", udec_(ip.byte[2]), ".", udec_(ip.byte[1]), ".", udec_(ip.byte[0]))
+
+  repeat until mdns.ready()
+    waitms(100)
+  debug("Name ", zstr_(mdns.name()), ".local")
+
+  ' Your program goes here.  The network cog keeps the address and the name alive.
+  repeat

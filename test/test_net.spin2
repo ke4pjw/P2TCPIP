@@ -1,0 +1,99 @@
+{Spin2_v55}
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+CON
+  _clkfreq = 200_000_000
+  DBG = $7EF00
+  PHY_BASE = 16
+  NET_LONGS = net.BASE_LONGS + 6 * net.TCP_LONGS + 4 * net.UDP_LONGS
+OBJ
+  eth : "eth_lan8720"
+  net : "p2_tcpip"
+VAR
+  long netMem[NET_LONGS]
+  long stk[8 * 160]
+  long bufs[6 * 1024 / 4]
+  long hits, ubytes
+  long cbuf[256]
+PUB main() | i, u
+  long[DBG] := 1
+  eth.setPins(PHY_BASE)
+  net.runAsTask()                                        ' the emulator was only used with one Spin2 cog
+  if net.startSized(eth.driver(), @netMem, NET_LONGS, 6, 4, net.ip4(10,9,0,2), $FFFFFF00, net.ip4(10,9,0,1)) < 0
+    long[DBG] := -1
+    repeat
+  repeat i from 0 to 5
+    byte[DBG][4 + i] := byte[net.macAddr()][i]
+  net.tcpListen(7)
+  net.tcpListen(80)
+  repeat i from 0 to 1
+    taskspin(NEWTASK, echo(i), @stk[i * 160])
+  repeat i from 2 to 3
+    taskspin(NEWTASK, web(i), @stk[i * 160])
+  taskspin(NEWTASK, udpEcho(4), @stk[4 * 160])
+  taskspin(NEWTASK, client(5), @stk[5 * 160])
+  net.udpHandler(net.udpOpen(5568), @onE131)
+  long[DBG] := 2
+  repeat
+    tasknext()
+    long[DBG+16], long[DBG+20], long[DBG+24], long[DBG+28], long[DBG+32] := net.stats()
+    long[DBG+48], long[DBG+52], long[DBG+56] := net.rxStats()
+
+PUB onE131(p, n, ip, port)
+  ubytes += n
+  long[DBG+36] := ubytes
+
+PRI echo(id) | s, n, p
+  p := @bufs + id * 1024
+  repeat
+    s := net.tcpAccept(7, net.FOREVER)
+    repeat
+      n := net.tcpRecv(s, p, 1024, 30_000)
+      if n <= 0
+        quit
+      net.tcpSend(s, p, n)
+    net.tcpClose(s)
+
+PRI web(id) | s, n, p
+  p := @bufs + id * 1024
+  repeat
+    s := net.tcpAccept(80, net.FOREVER)
+    repeat
+      n := net.tcpRecvLine(s, p, 1024, 5000)
+    while n > 0
+    if n == 0
+      hits++
+      net.tcpSendStr(s, @\"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n")
+      net.tcpSendStr(s, @\"hello from the P2\r\n")
+      repeat n from 1 to 400
+        net.tcpSendStr(s, @\"0123456789abcdef0123456789abcdef\n")
+    net.tcpClose(s)
+
+PRI udpEcho(id) | u, n, ip, port, p
+  p := @bufs + id * 1024
+  u := net.udpOpen(7)
+  repeat
+    n, ip, port := net.udpRecv(u, p, 1024, net.FOREVER)
+    net.udpSend(u, ip, port, p, n)
+
+PRI client(id) | s, i, n, t, tot
+  repeat 3000
+    tasknext()
+  repeat                                                  ' until the test server is listening
+    s := net.tcpConnect(net.ip4(10,9,0,1), 9000, 10_000)
+    if s >= 0
+      quit
+    t := getms()
+    repeat while getms() - t < 100
+      tasknext()
+  long[DBG+40] := s
+  if s >= 0
+    repeat i from 0 to 255
+      cbuf[i] := i * $01010101
+    repeat 100
+      net.tcpSend(s, @cbuf, 1024)
+    net.tcpSendStr(s, @"END")
+    net.tcpClose(s)
+  s := net.tcpConnect(net.ip4(10,9,0,1), 9999, 5000)     ' nobody listens: must be refused
+  long[DBG+44] := s
+  repeat
+    tasknext()

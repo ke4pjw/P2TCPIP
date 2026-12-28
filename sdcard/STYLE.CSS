@@ -1,0 +1,36 @@
+:root { --ink: #1d2326; --paper: #f4f5f2; --card: #ffffff; --teal: #1f6970; --amber: #e8a33d; --line: #cfd5d2; }
+@media (prefers-color-scheme: dark) {
+  :root { --ink: #e6ebe9; --paper: #14191b; --card: #1d2427; --teal: #6cc0c7; --line: #374144; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.6 "Segoe UI", system-ui, sans-serif; }
+header, main, footer { max-width: 1000px; margin: 0 auto; padding: 0 24px; }
+header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 32px; padding-top: 20px; padding-bottom: 20px; }
+.brand { display: flex; align-items: center; gap: 12px; color: var(--ink); font-weight: 600; text-decoration: none; }
+nav { display: flex; flex-wrap: wrap; gap: 4px 20px; }
+a { color: var(--teal); text-underline-offset: 3px; }
+a:focus-visible { outline: 3px solid var(--amber); outline-offset: 3px; }
+main { padding-top: 32px; padding-bottom: 48px; }
+h1 { font-size: 40px; line-height: 1.15; margin: 0 0 16px; text-wrap: balance; }
+h2 { font-size: 24px; margin: 48px 0 8px; }
+p { max-width: 65ch; }
+img { max-width: 100%; height: auto; }
+.hero { display: grid; grid-template-columns: 1fr 400px; gap: 48px; align-items: center; }
+.live { margin: 24px 0 0; border-top: 1px solid var(--line); }
+.live div { display: flex; justify-content: space-between; gap: 16px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+dd { margin: 0; font-family: Consolas, Menlo, monospace; font-variant-numeric: tabular-nums; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; vertical-align: top; padding: 8px 16px 8px 0; border-bottom: 1px solid var(--line); }
+td:first-child { white-space: nowrap; font-weight: 600; }
+code, pre { font-family: Consolas, Menlo, monospace; font-size: 15px; }
+pre { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 16px; overflow-x: auto; }
+.types { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 24px; margin: 24px 0; }
+figure { margin: 0; }
+figcaption { font: 15px Consolas, Menlo, monospace; margin-top: 8px; }
+.code { font: 700 96px/1 Consolas, Menlo, monospace; color: var(--teal); margin: 24px 0 8px; }
+footer { padding-top: 16px; padding-bottom: 32px; border-top: 1px solid var(--line); font-size: 15px; }
+@media (max-width: 760px) {
+  .hero { grid-template-columns: 1fr; gap: 24px; }
+  .hero img { max-width: 300px; margin: 0 auto; }
+  h1 { font-size: 32px; }
+}
