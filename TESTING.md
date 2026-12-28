@@ -71,7 +71,7 @@ The same at 2,000,000 baud, without flow control:
 | 2 TCP echoes and 3 web pages at the same time | all right, 91 KB/s each | all right, 91-99 KB/s each |
 
 - `sd_web_server.spin2` with `-D PPP` at 2,000,000 baud: 3 times 16 of 16 files identical, 96-155 KB/s; one file of 58 KB at 182 KB/s.
-- The start page shows `Driver: PPP over a serial line`. The names on the five Ethernet boards have not been looked at yet.
+- The start page shows `Driver: PPP over a serial line`. With the ENC624J600 it shows `ENC624J600`; the other four boards were not looked at.
 - UDP echo at 115200 baud, 1 to 1472 bytes: 20 of 20, stack in its own cog. (The echo in `tcpip_demo.spin2` handles 512 bytes at most.)
 - `sd_web_server.spin2` with `-D PPP` at 115200 baud: all 16 plain files of the demo site identical, both live pages right, 116 KB in 11.9 s; 6 files at the same
   time identical; a missing page gives 404; `http://p2web.local/` works.
