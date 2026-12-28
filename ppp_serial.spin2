@@ -353,8 +353,9 @@ PRI lineDown()
 PRI timers() | now, m
   ifnot cog
     return
+  if dialUp
+    commands()                          ' also during PPP: the other side may have hung up without a word
   if textOn
-    commands()
     return
   now := getms()
   if dialUp && not (lcpMine && lcpHis) && now - dialMs >= DIAL_MS
@@ -607,8 +608,8 @@ PRI hangUp()
 
 
 PRI commands() | c
-' Read what the other side types
-  repeat while textPut <> textGet && textOn
+' Read what the other side types.  During PPP this is only what comes between the frames.
+  repeat while textPut <> textGet
     if textPut - textGet > TEXT_SIZE    ' too much: begin again with what comes now
       textGet := textPut
       lineLen := 0
@@ -621,7 +622,11 @@ PRI commands() | c
       if lineLen >= 2 && line[0] == "A" && line[1] == "T"
         if lineLen >= 3 && (line[2] == "D" || line[2] == "A")    ' dial or answer
           connect(@\"\r\nCONNECT\r\n")
+          return
         else
+          ifnot textOn                  ' a new call while we thought that the old one was still there
+            lineDown()
+            textOn := true
           sendText(@\"\r\nOK\r\n")
       lineLen := 0
     elseif c > 32
@@ -634,6 +639,7 @@ PRI commands() | c
       if lineLen >= 6                   ' this one has no end of line
         if strcomp(@line + lineLen - 6, @"CLIENT")
           connect(@"CLIENTSERVER")
+          return
 
 
 PRI connect(pAnswer)
@@ -785,6 +791,8 @@ receive       testp     rxPin           wc
               xor       rByte, rEsc
               mov       rEsc, #0
               tjnz      rLen, #.store
+              cmp       rByte, #$FF     wz      ' every frame begins with this.  Anything else is no PPP:
+        if_ne jmp       #asText                 ' perhaps a new call
               rdlong    rTmp, ptra[X_RXGET]     ' first byte of a frame: is there a buffer for it?
               subr      rTmp, rCount
               cmp       rTmp, #RX_BUFS  wc

@@ -244,7 +244,8 @@ dead line is noticed. Options we do not know are refused, so header compression 
 
 **Windows** dials first, even over a direct cable. With `setDialUp(true)` the PASM loop passes on characters as text while `textOn` is set, and
 `commands()` answers them: `AT...` with OK, `ATD...` with CONNECT, `CLIENT` with CLIENTSERVER. Then PPP begins. After a hang-up, a dead line, or 20
-seconds without PPP it waits for the next call. In `p2ppp.inf` the lower filter must be `ROOTMODEM` (`RootMdm.sys`): with `Modem`, Windows
+seconds without PPP it waits for the next call. A new call is also answered during PPP, when the other side has gone without a word: every frame
+begins with $FF, so what begins with something else is passed on as text. In `p2ppp.inf` the lower filter must be `ROOTMODEM` (`RootMdm.sys`): with `Modem`, Windows
 cannot open the port (error 633). Its `Properties` line holds the highest speed; Windows never goes above it, whatever the connection asks for. Dropping DTR resets the P2 over its programming cable; opening the port does not.
 
 **Different from Ethernet:**

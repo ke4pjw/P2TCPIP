@@ -3,7 +3,7 @@
 **P2TCPIP** puts a Parallax Propeller 2 on the network. It is a TCP/IP stack in software, written in Spin2 and PASM2, and it works the same
 way with five different Ethernet chips.
 
-Version 20261227.1.1 · MIT License · Copyright (c) 2026 Terry E. Trapp, KE4PJW
+Version 20261228.1.1 · MIT License · Copyright (c) 2026 Terry E. Trapp, KE4PJW
 
 ## Why
 
@@ -106,7 +106,7 @@ Then open one of the programs in `examples`, such as `web_page.spin2`, or load t
 | `examples` | Short programs: web page (one for each chip), TCP client, UDP echo, E1.31, DHCP and name, DNS |
 | `p2_tcpip.spin2` | The stack |
 | `eth_*.spin2` | The Ethernet drivers |
-| `ppp_serial.spin2`, `tools/windows/p2ppp.inf` | PPP over a serial line, and what Windows needs for it |
+| `ppp_serial.spin2`, `tools/windows` | PPP over a serial line, and what Windows needs for it |
 | `net_dhcp.spin2`, `net_mdns.spin2`, `net_dns.spin2` | The services |
 | `sd_web_server.spin2`, `http_files.spin2` | The web server: the program, and the object to use in your own |
 | `tcpip_demo.spin2` | Web page, TCP and UDP echo, and E1.31 counter in one cog |

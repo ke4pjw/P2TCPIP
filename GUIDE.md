@@ -351,14 +351,23 @@ Tested with Windows 11 on ARM, which installed it without a prompt. The file is 
 
 1. Run `control telephon.cpl`. On the tab "Modems" choose "Add", and tick "Don't detect my modem; I will select it from a list".
 2. Choose "Have Disk" and the file `p2ppp.inf`, then "P2 serial cable (PPP)" and the COM port of the P2.
-3. Make a dial-up connection with this device. The number is `1`; leave the user name and password empty. Its speed must be
-   that of the program: `p2ppp.inf` sets 2,000,000.
-4. In its properties, under IPv4 and "Advanced", turn off "Use default gateway on remote network". Otherwise Windows tries to reach the
-   internet through the P2.
-5. Load the program into the P2, connect, and open http://192.168.7.1/. Connecting takes about 7 seconds.
+3. In PowerShell, in the folder `tools\windows`, run `.\New-P2Connection.ps1`. It makes the connection `P2`. If Windows does not allow scripts:
+   `powershell -ExecutionPolicy Bypass -File New-P2Connection.ps1`.
+4. Load the program into the P2, connect with `rasdial P2` or in the network settings, and open http://192.168.7.1/. Connecting takes about 7
+   seconds. `rasdial P2 /disconnect` hangs up.
 
-**Hanging up resets the P2** when the line is its programming port, because Windows switches the DTR line. A program in RAM is then gone and
-must be loaded again; a program in flash starts again by itself. While Windows is connected, the COM port is in use and you cannot load.
+You can also make the connection by hand: device "P2 serial cable (PPP)", number `1`, no user name, speed 2,000,000, no hardware flow control. Then
+change two defaults of Windows. Under IPv4, "Advanced", turn off "Use default gateway on remote network", or your internet traffic goes to the
+P2. And set "Idle time before hanging up" to "never": Windows hangs up after 20 minutes without traffic.
+
+**Hanging up resets the P2** when the line is its programming port, because Windows switches the DTR line. No program can prevent that.
+
+- A program in RAM is then gone. Windows cannot connect again until you load it again: error 692.
+- To connect again without loading, put the program into the flash memory: `spinc -D PPP -f -p COM6 sd_web_server.spin2`. This
+  replaces what is there. The P2 then starts it after each reset, and Windows can connect again at once. Or use a separate USB
+  serial adapter on two other pins, which does not reset the P2.
+
+While Windows is connected, the COM port is in use and you cannot load.
 
 | Windows says | Meaning |
 |---|---|

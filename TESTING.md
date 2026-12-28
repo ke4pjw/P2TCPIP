@@ -78,7 +78,10 @@ The same at 2,000,000 baud, without flow control:
 - 30 seconds without traffic: still connected.
 - Hanging up resets the P2, as expected on the programming port; the next call then fails with error 692 until the program is loaded again.
 - `test/ppp/ppp_test.spin2`, two copies of the driver on one P2: passed at 2 Mbaud and at 115200 baud.
-- Not tested: Linux with `pppd`, a second call without a reset, a line that is pulled, long runs, Windows on an Intel or AMD PC.
+- A line that is dropped without a goodbye, with a test program in place of Windows: the P2 answers the next call at once.
+- `sd_web_server.spin2` in flash: Windows hung up and called again 3 times, twice at once and once after 3 seconds. Connected each time, in 6.8 to
+  8.8 s, and the page came.
+- Not tested: Linux with `pppd`, a second call by Windows without a reset, Windows dialing again by itself after a dropped line, a line that is pulled, long runs, Windows on an Intel or AMD PC.
 
 ### In an emulator
 
