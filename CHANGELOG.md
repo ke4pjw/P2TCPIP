@@ -2,6 +2,10 @@
 
 Versions are `date.release.build`: the date as year, month and day, then the release and the build of that release.
 
+## 20261228.1.2
+
+- `tools/windows/New-P2Connection.ps1` works without `-Phonebook`: it stopped with error 621
+
 ## 20261228.1.1
 
 - `ppp_serial.spin2`: PPP over a serial line in place of an Ethernet chip, tested with Windows 11. Existing programs work as before

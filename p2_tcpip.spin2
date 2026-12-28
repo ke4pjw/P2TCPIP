@@ -401,7 +401,7 @@ PUB poll() | p, n, fFrame, fDone, f, ^tcb_t c, ^udpsock_t q
 
 PUB version() : pStr
 '' Version of the project: date (year month day) . release . build
-  return @"20261228.1.1"
+  return @"20261228.1.2"
 
 
 PUB linkUp() : up

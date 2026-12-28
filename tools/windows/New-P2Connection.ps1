@@ -43,12 +43,14 @@ public static class P2Ras {
     static void Text(byte[] b, int at, int bytes, string s) { Array.Clear(b, at, bytes); Encoding.Unicode.GetBytes(s).CopyTo(b, at); }
 
     public static bool Exists(string book, string entry) {
+        if (book == "") book = null;              // PowerShell turns $null into an empty text
         int n = 0;
         return RasGetEntryPropertiesW(book, entry, null, ref n, IntPtr.Zero, IntPtr.Zero) == 603;   // 603: buffer too small
     }
 
     // The numbers are the places of the fields in the structure RASENTRY of ras.h
     public static uint Make(string book, string entry, string device) {
+        if (book == "") book = null;              // PowerShell turns $null into an empty text
         int n = 0;
         RasGetEntryPropertiesW(null, "", null, ref n, IntPtr.Zero, IntPtr.Zero);
         byte[] b = new byte[n];

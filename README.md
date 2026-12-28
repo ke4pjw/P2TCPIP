@@ -3,7 +3,7 @@
 **P2TCPIP** puts a Parallax Propeller 2 on the network. It is a TCP/IP stack in software, written in Spin2 and PASM2, and it works the same
 way with five different Ethernet chips.
 
-Version 20261228.1.1 · MIT License · Copyright (c) 2026 Terry E. Trapp, KE4PJW
+Version 20261228.1.2 · MIT License · Copyright (c) 2026 Terry E. Trapp, KE4PJW
 
 ## Why
 
