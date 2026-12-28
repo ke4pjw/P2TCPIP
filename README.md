@@ -61,8 +61,7 @@ A demo site with error pages is in the folder `sdcard`. `tools/Send-SdFiles.ps1`
 - DHCP, mDNS and DNS as small services in the network cog
 - E1.31 (sACN) lighting data, straight from the receive buffer
 
-It does not have IPv6, IP fragments, IGMP, TCP window scaling or TLS. **It has no encryption and no login**, so keep it on a network you trust and
-do not open it to the internet.
+It does not have IPv6, IP fragments, IGMP, TCP window scaling or TLS.
 
 ## Getting started
 

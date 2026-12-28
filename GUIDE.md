@@ -25,9 +25,14 @@ Each example is one short file. Open it, change `PHY_BASE` and the addresses, an
 
 `tcpip_demo.spin2` does several of these at once, with many tasks in one cog.
 
-From the command line, in the project folder:
+From the command line, start `spinc` in the folder `examples`:
 
-    spinc -d -r -p COM6 -t examples/udp_echo.spin2
+    cd examples
+    spinc -d -r -p COM6 -t udp_echo.spin2
+
+**Do not start it in the main folder** with `spinc examples/udp_echo.spin2`. The compiler looks for `"../p2_tcpip"` from the folder
+you are in first, which is then the folder *above* the project. If an older `p2_tcpip.spin2` or `eth_lan8720.spin2` is there, it is used
+without a warning.
 
 ### If your program is in several files
 
