@@ -101,6 +101,14 @@ You can write such services yourself: see `addService()` in `p2_tcpip.spin2`.
 2. Choose your Ethernet driver and pins in `sd_web_server.spin2`, as in every program.
 3. Load it into RAM: `spinc -d -r -p COM6 -t sd_web_server.spin2`. Then open http://p2web.local/.
 
+**Without an Ethernet chip**, the same program can use PPP over the USB cable: compile with `-D PPP`, or remove the `'` before `#define PPP`
+near the top of the file. Leave debug off:
+
+    spinc -D PPP -r -p COM6 sd_web_server.spin2
+
+Then connect the computer as described in [A serial line instead of an Ethernet chip](#a-serial-line-instead-of-an-ethernet-chip-ppp) and open
+http://192.168.7.1/ or http://p2web.local/. For Linux, set `WINDOWS = FALSE`. The speed is `PPP_BAUD`, 2,000,000 baud.
+
 The program itself does not go on the card. Never put a file named `_BOOT_P2.BIX` there: the P2 could start from it.
 
 To use the server in your own program, declare `web : "http_files"` and copy these lines:
@@ -307,7 +315,60 @@ A W6300 on quad SPI uses the same driver file and also needs `setMac()`. Only th
 
 It is about twice as fast as the W6100: a TCP echo runs at about 1550 KB/s.
 
+`eth.name()` gives the driver's name as a text, for a message or a page. The address stays valid. Every driver of this library has it.
+
 `DESIGN.md` describes what a driver must provide, if you want to write one for another chip.
+
+## A serial line instead of an Ethernet chip (PPP)
+
+A computer can also reach the P2 over a serial line, without any Ethernet chip. The USB cable that loads your programs is enough. Only the
+driver lines change:
+
+```spin2
+OBJ
+  ppp : "ppp_serial"
+
+  ppp.setPins(63, 62, 2_000_000)                        ' receive, transmit, baud: here the programming port
+  ppp.setDialUp(true)                                   ' for Windows; leave this out for Linux
+  ppp.setAddresses(net.ip4(192,168,7,1), net.ip4(192,168,7,2))  ' ours, and the one for the computer
+  net.start(ppp.driver(), @netMem, 0, 0, 0)
+  net.addService(ppp.service())                         ' gives the stack its address when the line is up
+```
+
+The complete program is [web_page_ppp.spin2](examples/web_page_ppp.spin2).
+
+- On the programming port, compile **without debug** and close the terminal: they use the same pins. Any other two pins work too, with a USB
+  serial adapter (3.3 V) or wires to a Raspberry Pi: each side's transmit goes to the other's receive, and GND to GND.
+- **Both sides must use the same speed.** At 2,000,000 baud a file arrives at up to 180 KB/s, at 115,200 baud at about 10 KB/s. If your serial
+  adapter or long wires cannot do 2,000,000, choose less on both sides. The driver uses one cog.
+- There is no password, and one computer per line. The other devices on your network do not see the P2.
+
+### Windows
+
+Windows offers PPP only for ports that have a modem entry. There is no modem: `tools\windows\p2ppp.inf` makes such an entry for the cable.
+Tested with Windows 11 on ARM. The file is **not signed**, so Windows may refuse it.
+
+1. Run `control telephon.cpl`. On the tab "Modems" choose "Add", and tick "Don't detect my modem; I will select it from a list".
+2. Choose "Have Disk" and the file `p2ppp.inf`, then "P2 serial cable (PPP)" and the COM port of the P2.
+3. Make a dial-up connection with this device. The number is `1`; leave the user name and password empty. Its speed must be
+   that of the program: `p2ppp.inf` sets 2,000,000.
+4. In its properties, under IPv4 and "Advanced", turn off "Use default gateway on remote network". Otherwise Windows tries to reach the
+   internet through the P2.
+5. Load the program into the P2, connect, and open http://192.168.7.1/. Connecting takes about 7 seconds.
+
+**Hanging up resets the P2** when the line is its programming port, because Windows switches the DTR line. A program in RAM is then gone and
+must be loaded again; a program in flash starts again by itself. While Windows is connected, the COM port is in use and you cannot load.
+
+| Windows says | Meaning |
+|---|---|
+| Error 633 | The COM port is in use, for example by a terminal, or the modem entry is wrong |
+| Error 692 | The P2 does not answer: no program in it, `setDialUp(true)` is missing, or the two speeds differ |
+
+### Linux
+
+Not tested yet. Leave out `setDialUp()`. This should connect, with the port's own name:
+
+    sudo pppd /dev/ttyUSB0 2000000 noauth local nocrtscts nodetach
 
 ## Using more than one cog
 

@@ -29,6 +29,9 @@ The LAN8720 has no buffer for frames, so it needs a second cog. **The hardware T
 their socket 0 runs in MACRAW mode and only passes raw Ethernet frames. The P2 does all of the TCP/IP in software, so every chip behaves the
 same, and the chip's 8 hardware sockets are not a limit. The ENC424J600 uses the same driver but has not been tested.
 
+No Ethernet chip? `ppp_serial.spin2` connects the P2 to a computer over a serial line with PPP, such as the USB cable that loads your programs.
+It is new: tested with Windows 11, not yet with Linux. See [GUIDE.md](GUIDE.md).
+
 ## The multitasking web server
 
 `sd_web_server.spin2` serves a web site from a FAT32 SD card. Six tasks in one cog listen at the same time, so a slow visitor does not hold up
@@ -103,6 +106,7 @@ Then open one of the programs in `examples`, such as `web_page.spin2`, or load t
 | `examples` | Short programs: web page (one for each chip), TCP client, UDP echo, E1.31, DHCP and name, DNS |
 | `p2_tcpip.spin2` | The stack |
 | `eth_*.spin2` | The Ethernet drivers |
+| `ppp_serial.spin2`, `tools/windows/p2ppp.inf` | PPP over a serial line, and what Windows needs for it |
 | `net_dhcp.spin2`, `net_mdns.spin2`, `net_dns.spin2` | The services |
 | `sd_web_server.spin2`, `http_files.spin2` | The web server: the program, and the object to use in your own |
 | `tcpip_demo.spin2` | Web page, TCP and UDP echo, and E1.31 counter in one cog |

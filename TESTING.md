@@ -53,6 +53,33 @@ The same server and site on the other chips, with address and name from DHCP and
 In 2 of these 15 runs (W6100, W6300) one request took a second longer; that first W6100 run made 495 KB/s. The cause is not known.
 Perhaps a connection request that was not answered: Windows repeats it after 1 second.
 
+**PPP over a serial line**, 2026-12-28, P2 at 300 MHz. Windows 11 (ARM) with its own dial-up, over the programming cable at 115200 baud:
+
+| Test | Stack in its own cog | Stack as a task |
+|---|---|---|
+| Connect | 6.7 s | 6.6 s |
+| Web pages, one after another | 10 of 10 | 10 of 10 |
+| TCP echo, 60,000 bytes | right, 9.9 KB/s each way | right, 10.0 KB/s each way |
+| 2 TCP echoes and 3 web pages at the same time | all right | all right |
+
+The same at 2,000,000 baud, without flow control:
+
+| Test | Stack in its own cog | Stack as a task |
+|---|---|---|
+| Connect | 6.6 s | 6.6 s |
+| TCP echo, 600,000 bytes | right, 177 KB/s each way | right, 150 KB/s each way |
+| 2 TCP echoes and 3 web pages at the same time | all right, 91 KB/s each | all right, 91-99 KB/s each |
+
+- `sd_web_server.spin2` with `-D PPP` at 2,000,000 baud: 3 times 16 of 16 files identical, 96-155 KB/s; one file of 58 KB at 182 KB/s.
+- The start page shows `Driver: PPP over a serial line`. The names of the other three drivers are compiled in, but were not looked at on hardware.
+- UDP echo at 115200 baud, 1 to 1472 bytes: 20 of 20, stack in its own cog. (The echo in `tcpip_demo.spin2` handles 512 bytes at most.)
+- `sd_web_server.spin2` with `-D PPP` at 115200 baud: all 16 plain files of the demo site identical, both live pages right, 116 KB in 11.9 s; 6 files at the same
+  time identical; a missing page gives 404; `http://p2web.local/` works.
+- 30 seconds without traffic: still connected.
+- Hanging up resets the P2, as expected on the programming port; the next call then fails with error 692 until the program is loaded again.
+- `test/ppp/ppp_test.spin2`, two copies of the driver on one P2: passed at 2 Mbaud and at 115200 baud.
+- Not tested: Linux with `pppd`, a second call without a reset, a line that is pulled, long runs, Windows on an Intel or AMD PC.
+
 ### In an emulator
 
 Before the receiver was changed on 2026-12-26 to accept back-to-back frames; not repeated since. The

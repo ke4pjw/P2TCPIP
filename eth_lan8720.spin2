@@ -84,6 +84,11 @@ PUB setPins(basePin)
   base := basePin
 
 
+PUB name() : pStr
+'' The driver's name, for messages and pages.  May be called at any time.
+  return @"LAN8720"
+
+
 PUB driver() : p
 '' Address of the method table for the stack's start()
   drvTable[D_VERSION]  := DRV_VERSION

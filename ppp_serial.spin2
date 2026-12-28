@@ -1,0 +1,883 @@
+{Spin2_v55}
+'' =================================================================================================
+''  ppp_serial.spin2 - PPP over a serial line, in place of an Ethernet chip
+''
+''  * For a line to a computer that speaks PPP, such as Linux with pppd.  No passwords.
+''  * Windows wants to dial first, even over a direct cable: setDialUp(true) makes the P2 answer that.
+''  * The stack knows only Ethernet, so this driver acts as an Ethernet with one neighbour: it takes the Ethernet
+''    header off what is sent, puts one on what is received, and answers ARP requests itself.
+''  * One cog moves the bytes and does framing and check sum.  The negotiation runs in the methods that the stack calls.
+''  * Give driver() to the stack's start(), and service() to its addService(): that passes the address on which the
+''    two sides have agreed to the stack.
+''  * tx() never waits, because a serial line is slow.  When the queue is full the frame is dropped; TCP sends it again.
+''
+''  Written from RFC 1661 (LCP), RFC 1662 (framing) and RFC 1332 (IPCP).
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+
+CON
+
+  { method table for the stack: keep in step with p2_tcpip.spin2 }
+  DRV_VERSION = $4554_4801              ' "ETH", version 1
+  #0, D_VERSION, D_MAXFRAME, D_GETMAC, D_START, D_RXFRAME, D_RXDONE, D_TX, D_LINKUP, D_STATS, D_LONGS
+
+  { the table for addService(): must match S_... in p2_tcpip.spin2 }
+  #0, S_PORT, S_PACKET, S_TICK, S_SEND, S_ADDRESS, S_SETADDR, S_LINK, S_MAC, S_LONGS
+
+  { phase() }
+  #0, NO_PEER, NO_ADDRESS, READY
+
+  MAX_FRAME = 1514                      ' largest frame tx() takes: 14 bytes Ethernet header and 1500 bytes
+  ETH_HDR   = 14
+  RAW_AT    = 10                        ' a PPP frame starts here in its buffer: its data are then where Ethernet has them
+  RAW_HDR   = 4                         ' $FF $03 and the protocol
+  MAX_RAW   = RAW_HDR + 1500 + 2        ' with check sum
+  RX_BUFS   = 4                         ' MUST be a power of 2
+  TX_BUFS   = 8                         ' MUST be a power of 2
+  BUF_SIZE  = 1536                      ' bytes for each of them
+  TEXT_SIZE = 64                        ' MUST be a power of 2
+  LINE_MAX  = 40                        ' longest command that we look at
+  OPT_MAX   = 128                       ' longest list of options we look at
+
+  RETRY_MS  = 1000                      ' time between requests that get no answer
+  ECHO_MS   = 5000                      ' time between the questions whether the other side is still there
+  DIAL_MS   = 20_000                    ' no PPP for so long after dialing: wait for the next call
+  ECHO_MISS = 4                         ' so many without an answer: the line is dead
+
+  { protocols }
+  P_IP      = $0021
+  P_IPCP    = $8021
+  P_LCP     = $C021
+
+  { codes in LCP and IPCP }
+  #1, CONF_REQ, CONF_ACK, CONF_NAK, CONF_REJ, TERM_REQ, TERM_ACK, CODE_REJ, PROTO_REJ, ECHO_REQ, ECHO_REP, DISCARD, IDENTIFY, TIME_LEFT
+
+  { options }
+  O_MRU     = 1
+  O_ACCM    = 2
+  O_MAGIC   = 5
+  O_IPADDR  = 3
+
+VAR
+
+  { shared with the driver's cog: it reads the first eight when it starts.  Keep the order, see entry }
+  long  pinRx, pinTx, bitCfg, pRxBuf, pTxBuf, modeRx, modeTx, pText
+  long  rxPut, rxGet                    ' frames received: driver's cog; frames released: stack's side
+  long  txPut, txGet                    ' frames queued: stack's side; frames sent: driver's cog
+  long  cGood, cBad, cFull              ' driver's cog
+  long  textOn                          ' stack's side: true = pass on what comes in as text, false = PPP frames
+  long  textPut                         ' driver's cog: characters received as text
+  long  rxLen[RX_BUFS]                  ' driver's cog: length without check sum
+  long  txLen[TX_BUFS]                  ' stack's side: length; bit 31 = text, to be sent as it is
+  long  txMap[TX_BUFS]                  ' stack's side: the control characters to escape
+  long  rxbuf[RX_BUFS * BUF_SIZE / 4]
+  long  txbuf[TX_BUFS * BUF_SIZE / 4]
+
+  { settings }
+  long  baudRate, wantIp, wantPeer, extraRx, extraTx, dialUp
+
+  { only for the stack's side: all methods in the table run in one cog }
+  long  cog                             ' cog + 1, 0 = none
+  long  lcpMine, lcpHis, ipMine, ipHis  ' true: the other side accepted our settings, we accepted its settings
+  long  lcpSkip                         ' options that the other side does not know, one bit each
+  long  reqId, reqMs, nextId
+  long  magic, askMap, sendMap
+  long  myIp, peerIp
+  long  echoMs, missed
+  long  dropped
+  long  arpLen, gaveArp
+  long  textGet, lineLen, dialMs
+  long  arpBuf[11]
+  long  table[D_LONGS]
+  long  svc[S_LONGS]
+  long  givenIp, givenPeer
+  byte  accept[OPT_MAX], refuse[OPT_MAX]
+  byte  myMac[6]
+  byte  text[TEXT_SIZE], line[LINE_MAX + 1]
+
+DAT
+ownMac        byte      $02, $50, $32, $50, $50, $01    ' made up, never leaves the P2
+peerMac       byte      $02, $50, $32, $50, $50, $02
+
+
+PUB setPins(rx, tx_, baud)
+'' Set the serial pins, 8 data bits, no parity, 1 stop bit.  rx is the pin on which the P2 receives.
+'' Call this before the stack's start().
+  pinRx    := rx
+  pinTx    := tx_
+  baudRate := baud
+
+
+PUB setModes(rx, tx_)
+'' Extra smart pin settings, such as P_INVERT_IN for rx and P_INVERT_OUTPUT for tx_ when the line is inverted.
+'' Call it before the stack's start().
+  extraRx := rx
+  extraTx := tx_
+
+
+PUB setDialUp(on)
+'' True: wait until the other side dials, as Windows does, and answer its commands: AT.. with OK, ATD.. with CONNECT, and
+'' CLIENT with CLIENTSERVER.  PPP begins after that.  Linux does not need this.  Call it before the stack's start().
+  dialUp := on
+
+
+PUB setAddresses(mine, peer)
+'' Ask for our own address, or 0 to take what the other side gives, and offer one to a computer that has none, or 0.
+'' Without this call both are 0.  Call it before the stack's start().
+  wantIp   := mine
+  wantPeer := peer
+
+
+PUB name() : pStr
+'' The driver's name, for messages and pages.  May be called at any time.
+  return @"PPP over a serial line"
+
+
+PUB driver() : p
+'' Address of the method table for the stack's start()
+  table[D_VERSION]  := DRV_VERSION
+  table[D_MAXFRAME] := MAX_FRAME
+  table[D_GETMAC]   := @getMac
+  table[D_START]    := @start
+  table[D_RXFRAME]  := @rxFrame
+  table[D_RXDONE]   := @rxDone
+  table[D_TX]       := @tx
+  table[D_LINKUP]   := @linkUp
+  table[D_STATS]    := @stats
+  return @table
+
+
+PUB service() : p
+'' Table for the stack's addService(): gives the stack the address from the negotiation
+  givenIp := givenPeer := 0
+  svc[S_PORT]   := 0                    ' no datagrams, please
+  svc[S_PACKET] := @packet
+  svc[S_TICK]   := @tick
+  return @svc
+
+
+PUB phase() : ph
+'' NO_PEER, NO_ADDRESS (the other side answers, but there is no address yet) or READY
+  if lcpMine && lcpHis
+    return ipMine && ipHis ? READY : NO_ADDRESS
+  return NO_PEER
+
+
+PUB addresses() : mine, peer
+'' The two addresses, 0 while not known
+  return myIp, peerIp
+
+
+PUB lost() : n
+'' Frames that tx() dropped because the line could not keep up
+  return dropped
+
+
+' ================================================================= called by the stack, all in one cog ==
+
+PUB getMac(pMac) : ok
+  bytemove(pMac, @ownMac, 6)
+  return true
+
+
+PUB start(pMac) : ok
+'' Start the driver's cog.  False if none is free, or if the baud rate is not possible.
+  stop()
+  bytemove(@myMac, pMac, 6)
+  if baudRate < 300 || baudRate > clkfreq / 64
+    return false
+  bitCfg := muldiv64(clkfreq, $1_0000, baudRate) & $FFFF_FC00 | 7
+  pRxBuf := @rxbuf
+  pTxBuf := @txbuf
+  pText  := @text
+  textPut := textGet := lineLen := 0
+  textOn := dialUp
+  modeRx := P_ASYNC_RX | extraRx
+  modeTx := P_ASYNC_TX | P_OE | extraTx
+  rxPut  := rxGet := txPut := txGet := 0
+  cGood  := cBad := cFull := dropped := 0
+  arpLen := gaveArp := 0
+  lcpSkip := askMap := 0
+  myIp   := wantIp
+  peerIp := 0
+  magic  := getrnd()
+  lineDown()
+  cog := coginit(COGEXEC_NEW, @entry, @pinRx) + 1
+  return cog <> 0
+
+
+PUB stop()
+  if cog
+    cogstop(cog - 1)                    ' this also releases the pins
+    cog := 0
+  lcpMine := lcpHis := ipMine := ipHis := false
+
+
+PUB rxFrame() : p, len | proto
+'' Oldest received frame, as an Ethernet frame.  len = 0 if there is none.  Call rxDone() to release it.
+  if arpLen
+    gaveArp := true
+    return @arpBuf, arpLen
+  repeat while rxPut <> rxGet
+    p   := @rxbuf + (rxGet & (RX_BUFS - 1)) * BUF_SIZE
+    len := rxLen[rxGet & (RX_BUFS - 1)] - RAW_HDR
+    if byte[p][RAW_AT] == $FF && byte[p][RAW_AT + 1] == $03
+      proto := byte[p][RAW_AT + 2] << 8 | byte[p][RAW_AT + 3]
+      if proto == P_IP
+        if phase() == READY
+          bytemove(p, @myMac, 6)
+          bytemove(p + 6, @peerMac, 6)
+          byte[p][12] := $08
+          byte[p][13] := $00
+          return p, len + ETH_HDR
+      else
+        control(proto, p + ETH_HDR, len)
+    rxGet++
+  return 0, 0
+
+
+PUB rxDone()
+  if gaveArp                            ' not arpLen: tx() may have set that since rxFrame()
+    gaveArp := false
+    arpLen  := 0
+  else
+    rxGet++
+
+
+PUB tx(p, len) | q
+'' Queue one Ethernet frame.  Returns at once.
+  if phase() <> READY || len < ETH_HDR
+    return
+  if byte[p][12] == $08 && byte[p][13] == $06
+    answerArp(p, len)
+  elseif byte[p][12] == $08 && byte[p][13] == $00
+    if q := room()
+      len := len <# MAX_FRAME
+      bytemove(q + ETH_HDR, p + ETH_HDR, len - ETH_HDR)
+      queue(q, P_IP, len - ETH_HDR, sendMap)
+    else
+      dropped++
+
+
+PUB linkUp() : up
+'' True when both sides have agreed on everything.  The stack calls this all the time, so the timers are here.
+  timers()
+  return phase() == READY
+
+
+PUB stats() : good, bad, full
+  return cGood, cBad, cFull
+
+
+' ======================================================================================= as a service ==
+
+PUB tick() | f, gw
+  if phase() == READY && (myIp <> givenIp || peerIp <> givenPeer)
+    givenIp   := myIp
+    givenPeer := peerIp
+    { The stack learns a neighbour only inside its own subnet, so 255.255.255.255 would stop it.  Everything goes
+      down the line anyway: any gateway in the subnet will do, and answerArp() speaks for it. }
+    gw := peerIp
+    if (gw ^ myIp) >> 8 <> 0 || gw & $FF == 0 || gw & $FF == 255
+      gw := (myIp & $FFFF_FF00) | 1
+      if gw == myIp
+        gw++
+    f := svc[S_SETADDR]
+    f(myIp, $FFFF_FF00, gw):1
+
+
+PUB packet(p, n, fromIp, fromPort)
+' Not used, but the table needs one
+
+
+' ======================================================================================== sending ==
+
+PRI room() : q
+' A free transmit buffer, or 0
+  if txPut - txGet < TX_BUFS
+    return @txbuf + (txPut & (TX_BUFS - 1)) * BUF_SIZE
+
+
+PRI queue(q, proto, n, map) | i
+' Send the n bytes at q + ETH_HDR
+  byte[q][RAW_AT]     := $FF
+  byte[q][RAW_AT + 1] := $03
+  byte[q][RAW_AT + 2] := proto >> 8
+  byte[q][RAW_AT + 3] := proto
+  i := txPut & (TX_BUFS - 1)
+  txLen[i] := n + RAW_HDR
+  txMap[i] := map
+  txPut++                               ' last: the driver's cog now takes it
+
+
+PRI sendCtl(proto, code, id, p, n) : ok | q
+' Send a message of LCP or IPCP
+  ifnot q := room()
+    return false
+  byte[q][ETH_HDR]     := code
+  byte[q][ETH_HDR + 1] := id
+  putWord(q + ETH_HDR + 2, n + 4)
+  bytemove(q + ETH_HDR + 4, p, n)
+  queue(q, proto, n + 4, proto == P_LCP ? $FFFF_FFFF : sendMap)     ' LCP must be readable with any settings
+  return true
+
+
+PRI answerArp(p, len)
+' The stack asks for the MAC address of a neighbour: put the answer where rxFrame() finds it
+  if len < 42 || byte[p][21] <> 1
+    return
+  if getLong(p + 28) == getLong(p + 38)
+    return                              ' it only tells its own address
+  bytemove(@arpBuf, p + 6, 6)           ' to the stack
+  bytemove(@arpBuf + 6, @peerMac, 6)
+  bytemove(@arpBuf + 12, p + 12, 9)     ' type .. first byte of the operation
+  arpBuf.byte[21] := 2                  ' answer
+  bytemove(@arpBuf + 22, @peerMac, 6)
+  bytemove(@arpBuf + 28, p + 38, 4)
+  bytemove(@arpBuf + 32, p + 22, 10)
+  arpLen := 42
+
+
+' ==================================================================================== negotiation ==
+
+PRI lineDown()
+' Begin again
+  lcpMine := lcpHis := ipMine := ipHis := false
+  sendMap := $FFFF_FFFF
+  missed  := 0
+  dialMs  := getms()
+  reqId   := -1
+  reqMs   := getms() - RETRY_MS         ' ask at once
+
+
+PRI timers() | now, m
+  ifnot cog
+    return
+  if textOn
+    commands()
+    return
+  now := getms()
+  if dialUp && not (lcpMine && lcpHis) && now - dialMs >= DIAL_MS
+    hangUp()
+    return
+  if lcpMine && lcpHis && ipMine && ipHis
+    if now - echoMs >= ECHO_MS
+      echoMs := now
+      if missed >= ECHO_MISS
+        lineDown()
+        hangUp()
+      else
+        putLong(@m, magic)
+        if sendCtl(P_LCP, ECHO_REQ, nextId++, @m, 4)
+          missed++
+  elseif now - reqMs >= RETRY_MS
+    reqMs := now
+    if lcpMine && lcpHis
+      ifnot ipMine
+        askIp()
+      elseif ++missed > 10              ' the other side never asks for its address
+        lineDown()
+    elseifnot lcpMine
+      askLcp()
+    elseif ++missed > 10
+      lineDown()
+
+
+PRI askLcp() | n, o[4]
+  n := 0
+  ifnot lcpSkip.[O_ACCM]
+    n := addOption(@o, n, O_ACCM, askMap)
+  ifnot lcpSkip.[O_MAGIC]
+    n := addOption(@o, n, O_MAGIC, magic)
+  reqId := nextId++ & $FF
+  sendCtl(P_LCP, CONF_REQ, reqId, @o, n)
+
+
+PRI askIp() | o[2]
+  addOption(@o, 0, O_IPADDR, myIp)
+  reqId := nextId++ & $FF
+  sendCtl(P_IPCP, CONF_REQ, reqId, @o, 6)
+
+
+PRI addOption(p, n, kind, v) : after
+  byte[p][n]     := kind
+  byte[p][n + 1] := 6
+  putLong(p + n + 2, v)
+  return n + 6
+
+
+PRI control(proto, p, n) | len
+' A message that is not IP
+  if proto <> P_LCP && proto <> P_IPCP
+    if lcpMine && lcpHis                ' we do not know it: send it back
+      n <#= 1490
+      if len := room()
+        putWord(len + ETH_HDR + 4, proto)
+        bytemove(len + ETH_HDR + 6, p, n)
+        byte[len][ETH_HDR]     := PROTO_REJ
+        byte[len][ETH_HDR + 1] := nextId++
+        putWord(len + ETH_HDR + 2, n + 6)
+        queue(len, P_LCP, n + 6, $FFFF_FFFF)
+    return
+  if n < 4
+    return
+  len := getWord(p + 2)
+  if len < 4 || len > n
+    return
+  if proto == P_LCP
+    lcpIn(byte[p], byte[p][1], p + 4, len - 4)
+  elseif lcpMine && lcpHis
+    ipcpIn(byte[p], byte[p][1], p + 4, len - 4)
+
+
+PRI lcpIn(code, id, p, n)
+  case code
+    CONF_REQ:
+      if lcpMine && lcpHis              ' the other side has started again
+        lineDown()
+      lcpHis := judge(P_LCP, id, p, n)
+      bothLcp()
+    CONF_ACK:
+      if id == reqId && not lcpMine
+        lcpMine := true
+        bothLcp()
+    CONF_NAK, CONF_REJ:
+      if id == reqId && not lcpMine
+        corrected(P_LCP, code, p, n)
+        reqMs := getms() - RETRY_MS
+    TERM_REQ:
+      sendCtl(P_LCP, TERM_ACK, id, p, 0)
+      lineDown()
+      reqMs := getms()                  ' give it a moment
+      hangUp()
+    ECHO_REQ:
+      if lcpMine && lcpHis && n >= 4 && n <= OPT_MAX
+        bytemove(@accept, p, n)
+        putLong(@accept, magic)
+        sendCtl(P_LCP, ECHO_REP, id, @accept, n)
+    ECHO_REP:
+      missed := 0
+    TERM_ACK, CODE_REJ, PROTO_REJ, DISCARD, IDENTIFY, TIME_LEFT:
+    other:
+      sendCtl(P_LCP, CODE_REJ, nextId++, p - 4, n + 4 <# 64)
+
+
+PRI bothLcp()
+  if lcpMine && lcpHis
+    missed := 0
+    ipMine := ipHis := false
+    myIp   := wantIp ? wantIp : myIp    ' after a break, ask for the address we had
+    reqMs  := getms() - RETRY_MS        ' ask for the address at once
+
+
+PRI ipcpIn(code, id, p, n)
+  case code
+    CONF_REQ:
+      if ipMine && ipHis
+        ipMine := false                 ' the other side has started this part again
+        reqMs  := getms() - RETRY_MS
+      ipHis := judge(P_IPCP, id, p, n)
+      bothIp()
+    CONF_ACK:
+      if id == reqId && not ipMine && myIp
+        ipMine := true
+        bothIp()
+    CONF_NAK, CONF_REJ:
+      if id == reqId && not ipMine
+        corrected(P_IPCP, code, p, n)
+        if code == CONF_NAK
+          reqMs := getms() - RETRY_MS
+    TERM_REQ:
+      sendCtl(P_IPCP, TERM_ACK, id, p, 0)
+      ipMine := ipHis := false
+      reqMs  := getms()
+
+
+PRI bothIp()
+  if ipMine && ipHis
+    missed := 0
+    echoMs := getms()
+
+
+PRI judge(proto, id, p, n) : ok | i, kind, size, v, nA, nR, verdict
+' Look at the options that the other side wants.  Answer, and return true if we agree with all of them.
+' accept collects better values, refuse the options we do not know.
+  if n > OPT_MAX
+    return false
+  nA := nR := i := 0
+  v  := 0
+  repeat while i < n
+    if n - i < 2
+      return false
+    kind := byte[p][i]
+    size := byte[p][i + 1]
+    if size < 2 || size > n - i
+      return false
+    verdict := CONF_REJ
+    if size == 6
+      v := getLong(p + i + 2)
+    if proto == P_LCP
+      if kind == O_MRU && size == 4
+        verdict := CONF_ACK
+        if getWord(p + i + 2) < 1500    ' the stack has been told that it can send 1500
+          verdict := CONF_NAK
+          v := 1500
+      elseif kind == O_ACCM && size == 6
+        verdict := CONF_ACK
+      elseif kind == O_MAGIC && size == 6
+        verdict := CONF_ACK
+        if v == magic                   ' do we hear ourselves?
+          verdict := CONF_NAK
+          v := getrnd()
+          magic := getrnd()
+    elseif kind == O_IPADDR && size == 6
+      if v
+        verdict := CONF_ACK
+      elseif wantPeer
+        verdict := CONF_NAK
+        v := wantPeer
+    if verdict == CONF_REJ
+      bytemove(@refuse + nR, p + i, size)
+      nR += size
+    elseif verdict == CONF_NAK
+      accept[nA]     := kind
+      accept[nA + 1] := size
+      if size == 4
+        putWord(@accept + nA + 2, v)
+      else
+        putLong(@accept + nA + 2, v)
+      nA += size
+    i += size
+  if nR
+    sendCtl(proto, CONF_REJ, id, @refuse, nR)
+    return false
+  if nA
+    sendCtl(proto, CONF_NAK, id, @accept, nA)
+    return false
+  ifnot sendCtl(proto, CONF_ACK, id, p, n)
+    return false
+  { all accepted: use the values }
+  if proto == P_LCP
+    sendMap := $FFFF_FFFF
+  else
+    peerIp := 0
+  i := 0
+  repeat while i < n
+    if proto == P_LCP && byte[p][i] == O_ACCM
+      sendMap := getLong(p + i + 2)
+    elseif proto == P_IPCP
+      peerIp := getLong(p + i + 2)
+    i += byte[p][i + 1]
+  return true
+
+
+PRI corrected(proto, code, p, n) | i, kind, size, v
+' The other side does not accept something in our request
+  i := 0
+  repeat while n - i >= 2
+    kind := byte[p][i]
+    size := byte[p][i + 1]
+    if size < 2 || size > n - i
+      return
+    if proto == P_LCP
+      if code == CONF_REJ
+        if kind == O_ACCM || kind == O_MAGIC
+          lcpSkip |= 1 << kind
+      elseif size == 6
+        v := getLong(p + i + 2)
+        if kind == O_ACCM
+          askMap |= v
+        elseif kind == O_MAGIC
+          magic := getrnd()
+    elseif code == CONF_NAK && kind == O_IPADDR && size == 6
+      v := getLong(p + i + 2)
+      if v
+        myIp := v
+    i += size
+
+
+' ======================================================================================== dialing ==
+
+PRI hangUp()
+' Wait for the next call, if we are set to that
+  if dialUp
+    lineLen := 0
+    textGet := textPut
+    textOn  := true
+
+
+PRI commands() | c
+' Read what the other side types
+  repeat while textPut <> textGet && textOn
+    if textPut - textGet > TEXT_SIZE    ' too much: begin again with what comes now
+      textGet := textPut
+      lineLen := 0
+      return
+    c := text[textGet++ & (TEXT_SIZE - 1)] & $7F
+    if c >= "a" && c <= "z"
+      c -= 32
+    if c == 13
+      line[lineLen] := 0
+      if lineLen >= 2 && line[0] == "A" && line[1] == "T"
+        if lineLen >= 3 && (line[2] == "D" || line[2] == "A")    ' dial or answer
+          connect(@\"\r\nCONNECT\r\n")
+        else
+          sendText(@\"\r\nOK\r\n")
+      lineLen := 0
+    elseif c > 32
+      if c == "T" && lineLen > 1 && line[lineLen - 1] == "A" && not (line[0] == "A" && line[1] == "T")
+        line[0] := "A"                  ' a command begins here; what came before was noise
+        lineLen := 1
+      if lineLen < LINE_MAX
+        line[lineLen++] := c
+      line[lineLen] := 0
+      if lineLen >= 6                   ' this one has no end of line
+        if strcomp(@line + lineLen - 6, @"CLIENT")
+          connect(@"CLIENTSERVER")
+
+
+PRI connect(pAnswer)
+' From here on it is PPP
+  textOn := false                       ' first: the other side may be quick
+  sendText(pAnswer)
+  lineDown()
+  lineLen := 0
+  reqMs   := dialMs                     ' let the other side get ready
+
+
+PRI sendText(pz) | q, i
+  if q := room()
+    i := txPut & (TX_BUFS - 1)
+    txLen[i] := strsize(pz)
+    bytemove(q + RAW_AT, pz, txLen[i])
+    txLen[i] |= $8000_0000
+    txPut++                             ' last: the driver's cog now takes it
+
+
+' ================================================================================== small helpers ==
+
+PRI getWord(p) : v
+  return byte[p] << 8 | byte[p][1]
+
+
+PRI getLong(p) : v
+  return byte[p] << 24 | byte[p][1] << 16 | byte[p][2] << 8 | byte[p][3]
+
+
+PRI putWord(p, v)
+  byte[p]    := v >> 8
+  byte[p][1] := v
+
+
+PRI putLong(p, v)
+  byte[p]    := v >> 24
+  byte[p][1] := v >> 16
+  byte[p][2] := v >> 8
+  byte[p][3] := v
+
+
+' ==================================================================================== driver's cog ==
+' ptra = @pinRx.  Index of the variables behind it, in longs:
+CON
+  #8, X_RXPUT, X_RXGET, X_TXPUT, X_TXGET, X_GOOD, X_BAD, X_FULL, X_TEXTON, X_TEXTPUT, X_RXLEN
+  X_TXLEN = X_RXLEN + RX_BUFS
+  X_TXMAP = X_TXLEN + TX_BUFS
+
+DAT
+              org
+entry         setq      #8-1
+              rdlong    rxPin, ptra             ' rxPin .. textBase
+              mov       lenTab, ptra
+              add       lenTab, #X_RXLEN * 4
+              mov       tlenTab, ptra
+              add       tlenTab, #X_TXLEN * 4
+              mov       mapTab, ptra
+              add       mapTab, #X_TXMAP * 4
+              fltl      rxPin
+              wrpin     rxMode, rxPin
+              wxpin     bitTime, rxPin
+              dirh      rxPin
+              fltl      txPin
+              wrpin     txMode, txPin
+              wxpin     bitTime, txPin
+              dirh      txPin
+
+' Send frames.  Every wait goes through receive, so no byte is missed.
+txMain        call      #receive
+              rdlong    t0, ptra[X_TXPUT]
+              cmp       t0, txCount     wz
+        if_e  jmp       #txMain
+              mov       t0, txCount
+              and       t0, #TX_BUFS - 1
+              mov       txPtr, t0
+              mul       txPtr, ##BUF_SIZE
+              add       txPtr, txBase
+              add       txPtr, #RAW_AT
+              shl       t0, #2
+              mov       t1, tlenTab
+              add       t1, t0
+              rdlong    txLeft, t1
+              mov       t1, mapTab
+              add       t1, t0
+              rdlong    escMap, t1
+              testb     txLeft, #31     wc
+        if_c  jmp       #.plain
+              mov       txSum, ##$FFFF
+              mov       txByte, #$7E
+              call      #sendRaw
+.next1        rdbyte    txByte, txPtr
+              add       txPtr, #1
+              mov       t0, txByte
+              rep       #2, #8
+              shr       t0, #1          wc
+              crcbit    txSum, poly
+              call      #sendEsc
+              djnz      txLeft, #.next1
+              xor       txSum, ##$FFFF
+              mov       txByte, txSum
+              and       txByte, #$FF
+              call      #sendEsc
+              mov       txByte, txSum
+              shr       txByte, #8
+              call      #sendEsc
+              mov       txByte, #$7E
+              call      #sendRaw
+.sent         add       txCount, #1
+              wrlong    txCount, ptra[X_TXGET]
+              jmp       #txMain
+.plain        bitl      txLeft, #31
+.next2        rdbyte    txByte, txPtr
+              add       txPtr, #1
+              call      #sendRaw
+              djnz      txLeft, #.next2
+              jmp       #.sent
+
+sendEsc       cmp       txByte, #$7D    wz
+        if_ne cmp       txByte, #$7E    wz
+        if_e  jmp       #.escape
+              cmp       txByte, #$20    wc
+        if_nc jmp       #sendRaw
+              testb     escMap, txByte  wc
+        if_nc jmp       #sendRaw
+.escape       mov       txKeep, txByte
+              mov       txByte, #$7D
+              call      #sendRaw
+              mov       txByte, txKeep
+              xor       txByte, #$20
+' continues
+sendRaw       call      #receive
+              rdpin     t0, txPin       wc      ' C = still sending
+        if_c  jmp       #sendRaw
+        _ret_ wypin     txByte, txPin
+
+' Take one byte if there is one.  Uses only the r... registers.
+receive       testp     rxPin           wc
+        if_nc ret
+              rdpin     rByte, rxPin
+              shr       rByte, #24
+              rdlong    rTmp, ptra[X_TEXTON]
+              tjnz      rTmp, #asText
+              cmp       rByte, #$7E     wz
+        if_e  jmp       #flag
+              cmp       rByte, #$7D     wz
+        if_e  mov       rEsc, #$20
+        if_e  ret
+              xor       rByte, rEsc
+              mov       rEsc, #0
+              tjnz      rLen, #.store
+              rdlong    rTmp, ptra[X_RXGET]     ' first byte of a frame: is there a buffer for it?
+              subr      rTmp, rCount
+              cmp       rTmp, #RX_BUFS  wc
+              wrnc      rNoRoom
+              mov       rPtr, rCount
+              and       rPtr, #RX_BUFS - 1
+              mul       rPtr, ##BUF_SIZE
+              add       rPtr, rxBase
+              add       rPtr, #RAW_AT
+.store        add       rLen, #1
+              tjnz      rNoRoom, #.done
+              cmp       rLen, ##MAX_RAW wcz
+        if_a  jmp       #.done
+              wrbyte    rByte, rPtr
+              add       rPtr, #1
+              rep       #2, #8
+              shr       rByte, #1       wc
+              crcbit    rSum, poly
+.done         ret
+
+asText        mov       rTmp, rText
+              and       rTmp, #TEXT_SIZE - 1
+              add       rTmp, textBase
+              wrbyte    rByte, rTmp
+              add       rText, #1
+              wrlong    rText, ptra[X_TEXTPUT]
+              mov       rLen, #0
+              mov       rEsc, #0
+              mov       rNoRoom, #0
+        _ret_ mov       rSum, ##$FFFF
+
+flag          tjz       rLen, #.again           ' two flags in a row
+              tjnz      rNoRoom, #.noRoom
+              tjnz      rEsc, #.bad             ' $7D $7E: the sender gave up
+              cmp       rLen, #RAW_HDR + 2 wc
+        if_b  jmp       #.bad
+              cmp       rLen, ##MAX_RAW wcz
+        if_a  jmp       #.bad
+              cmp       rSum, ##$F0B8   wz
+        if_ne jmp       #.bad
+              sub       rLen, #2
+              mov       rTmp, rCount
+              and       rTmp, #RX_BUFS - 1
+              shl       rTmp, #2
+              add       rTmp, lenTab
+              wrlong    rLen, rTmp
+              add       rGood, #1
+              wrlong    rGood, ptra[X_GOOD]
+              add       rCount, #1
+              wrlong    rCount, ptra[X_RXPUT]   ' last: the stack's side now takes it
+              jmp       #.again
+.noRoom       add       rFull, #1
+              wrlong    rFull, ptra[X_FULL]
+              jmp       #.again
+.bad          add       rBad, #1
+              wrlong    rBad, ptra[X_BAD]
+.again        mov       rLen, #0
+              mov       rEsc, #0
+              mov       rNoRoom, #0
+        _ret_ mov       rSum, ##$FFFF
+
+poly          long      $8408                   ' FCS-16, bits reversed
+txCount       long      0
+rCount        long      0
+rLen          long      0
+rEsc          long      0
+rNoRoom       long      0
+rSum          long      $FFFF
+rText         long      0
+rGood         long      0
+rBad          long      0
+rFull         long      0
+
+rxPin         res       1                       ' these eight in the order of pinRx .. pText
+txPin         res       1
+bitTime       res       1
+rxBase        res       1
+txBase        res       1
+rxMode        res       1
+txMode        res       1
+textBase      res       1
+lenTab        res       1
+tlenTab       res       1
+mapTab        res       1
+t0            res       1
+t1            res       1
+txPtr         res       1
+txLeft        res       1
+escMap        res       1
+txSum         res       1
+txByte        res       1
+txKeep        res       1
+rByte         res       1
+rTmp          res       1
+rPtr          res       1
+              fit       496
