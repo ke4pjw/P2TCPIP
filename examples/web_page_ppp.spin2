@@ -1,0 +1,35 @@
+{Spin2_v55}
+'' Web page over a serial line, without an Ethernet chip: open http://192.168.7.1/ in a browser on the other computer.
+'' The page shows two live values.  The web server itself is in web_server.spin2 and does not depend on the line.
+''
+'' It uses the programming port, P62 and P63, so no other cable is needed.  Compile WITHOUT debug, which uses the same
+'' pins, and close the terminal.  The computer at the other end must speak PPP at 2000000 baud: see GUIDE.md.
+''
+'' Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+CON
+  _clkfreq = 300_000_000
+  RX = 63, TX = 62                      ' the P2 receives on RX
+  BAUD = 2_000_000                      ' the other computer must use the same speed
+  WINDOWS = TRUE                        ' Windows dials first; FALSE for Linux
+
+OBJ
+  ppp : "../ppp_serial"                 ' in place of the driver for an Ethernet chip
+  net : "../p2_tcpip"
+  web : "web_server"                    ' the application
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]       ' memory for 4 TCP and 4 UDP sockets
+
+
+PUB main() | r
+  ppp.setPins(RX, TX, BAUD)
+  ppp.setDialUp(WINDOWS)
+  ppp.setAddresses(net.ip4(192,168,7,1), net.ip4(192,168,7,2))  ' ours, and the one for the other computer
+  r := net.start(ppp.driver(), @netMem, 0, 0, 0)
+  if r == 0
+    r := net.addService(ppp.service())  ' gives the stack its address when the line is up
+  if r < 0
+    repeat                              ' no free cog
+
+  web.run(80)

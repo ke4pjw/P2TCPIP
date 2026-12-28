@@ -122,6 +122,11 @@ PUB setSpeed(hz)
   maxHz := 10_000 #> hz <# MAX_SCK
 
 
+PUB name() : pStr
+'' The driver's name, for messages and pages.  May be called at any time.
+  return @"ENC624J600"
+
+
 PUB driver() : p
 '' Address of the method table for the stack's start()
   drvTable[D_VERSION]  := DRV_VERSION

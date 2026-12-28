@@ -17,6 +17,7 @@
 <dl class="live">
 <div><dt>Name</dt><dd><%=@HOSTNAME%>.local</dd></div>
 <div><dt>Address</dt><dd><%=@IPADDRESS%></dd></div>
+<div><dt>Driver</dt><dd><%=@DRIVER%></dd></div>
 <div><dt>Running for</dt><dd id="uptime"><%=@UPTIME%></dd></div>
 <div><dt>Files sent</dt><dd id="visits"><%=@VISITS%></dd></div>
 <div><dt>Clock</dt><dd><%=@MEGAHERTZ%> MHz</dd></div>

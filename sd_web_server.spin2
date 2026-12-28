@@ -8,12 +8,23 @@
 ''  Cogs: this program with all its server tasks, the network, the SD driver, and the Ethernet driver
 ''  (one cog, or two for the LAN8720).
 ''
+''  Without an Ethernet chip: compile with -D PPP, or remove the ' before #define PPP below.  The P2 then talks PPP to a
+''  computer over the USB cable that loads the programs.  Compile that WITHOUT debug, close the terminal, and open
+''  http://p2web.local/ or http://192.168.7.1/ there.  GUIDE.md tells how to connect the computer.
+''
 ''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
 '' =================================================================================================
+
+'#define PPP                            ' a serial line instead of an Ethernet chip
 
 CON
   _clkfreq = 300_000_000
   PHY_BASE = 0                          ' first pin of the Ethernet board, a multiple of 8
+
+  PPP_RX   = 63                         ' only for PPP: the programming port, or any two other pins
+  PPP_TX   = 62
+  PPP_BAUD = 2_000_000                  ' the other computer must use the same speed
+  WINDOWS  = TRUE                       ' Windows dials first; FALSE for Linux
 
   SD_CS    = 60                         ' SD socket of the P2 Edge
   SD_MOSI  = 59
@@ -26,9 +37,15 @@ CON
   NET_LONGS = net.BASE_LONGS + TCP_SOCKS * net.TCP_LONGS + UDP_SOCKS * net.UDP_LONGS
 
 OBJ
+#ifdef PPP
+  eth  : "ppp_serial"                   ' in place of the driver for an Ethernet chip
+#else
   eth  : "eth_lan8720"                  ' the driver for your Ethernet chip
+#endif
   net  : "p2_tcpip"
+#ifndef PPP
   dhcp : "net_dhcp"
+#endif
   mdns : "net_mdns"
   web  : "http_files"
   str  : "jm_strings"
@@ -45,14 +62,24 @@ greeting      byte      "Hello from the Propeller 2", 0
 
 
 PUB main() | r, retryAt, updated
+#ifdef PPP
+  eth.setPins(PPP_RX, PPP_TX, PPP_BAUD)
+  eth.setDialUp(WINDOWS)
+  eth.setAddresses(net.ip4(192,168,7,1), net.ip4(192,168,7,2))  ' ours, and the one for the other computer
+#else
   ' Another Ethernet chip: change the driver in OBJ to eth_wiznet or eth_enc624j600, and this line as in
   ' examples/web_page_....spin2.  WIZnet chips also need net.setMac() here.
   eth.setPins(PHY_BASE)
+#endif
   r := net.startSized(eth.driver(), @netMem, NET_LONGS, TCP_SOCKS, UDP_SOCKS, 0, 0, 0)
   if r < 0
     debug("Ethernet did not start, error ", sdec_(r), " (-6: check driver, pins and setMac)")
     repeat
+#ifdef PPP
+  net.addService(eth.service())         ' gives the stack its address when the line is up; there is no DHCP
+#else
   net.addService(dhcp.service(@hostName))
+#endif
   net.addService(mdns.service(@hostName))
 
   ' What the .P2P files can show: <%=@GREETING%> and so on
@@ -61,6 +88,7 @@ PUB main() | r, retryAt, updated
   web.addString(@"HOSTNAME", @hostName)
   web.addString(@"IPADDRESS", @ipText)
   web.addString(@"UPTIME", @upText)
+  web.addString(@"DRIVER", eth.name())  ' the network driver in OBJ
   web.addNumber(@"SECONDS", @uptime)
   web.addNumber(@"VISITS", @visits)
   web.addNumber(@"MEGAHERTZ", @megahertz)

@@ -1,0 +1,213 @@
+{Spin2_v55}
+'' =================================================================================================
+''  ppp_test.spin2 - ppp_serial.spin2 against a second copy of itself, on one P2 and without wires
+''
+''  "dut" is the driver under the stack.  "far" is the other computer: this program builds and reads its packets.
+''  Each receive pin listens to the pin next to it.  Uses P48 to P51, where NOTHING may be connected.
+''  Two copies of one driver can share a mistake, so this does not replace a test against a real PPP program.
+''
+''     spinc -L . -d -r -t -p COM6 test/ppp/ppp_test.spin2          from the project folder; -D SLOW for 115200 baud
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+CON
+  _clkfreq = 300_000_000
+  DUT_RX = 48, FAR_TX = 49, FAR_RX = 50, DUT_TX = 51
+#ifdef SLOW
+  BAUD   = 115_200
+  ROUNDS = 40
+#else
+  BAUD   = 2_000_000
+  ROUNDS = 400
+#endif
+  HDR    = 14 + 20 + 8                  ' Ethernet, IP and UDP or ICMP
+  BIG    = 1472
+
+OBJ
+  dut : "ppp_serial"
+  far : "ppp_serial"
+  net : "p2_tcpip"
+
+VAR
+  long  netMem[net.DEFAULT_LONGS]
+  long  frame[1536 / 4]
+  long  buf[1536 / 4]
+  long  wrong
+  byte  mac[6]
+
+
+PUB main() | r, ip, mask, gw, mine, his, u, t, i, size, good, bytes, a, b, c
+  a := fcs(@"123456789", 9)
+  check(@"check sum of 123456789 is $906E", a == $906E)
+
+  dut.setPins(DUT_RX, DUT_TX, BAUD)
+  dut.setModes(P_PLUS1_A, 0)
+  far.setPins(FAR_RX, FAR_TX, BAUD)
+  far.setModes(P_PLUS1_A, 0)
+  far.setAddresses(net.ip4(10, 0, 0, 1), net.ip4(10, 0, 0, 2))
+  far.getMac(@mac)
+  check(@"far side starts", far.start(@mac))
+  r := net.start(dut.driver(), @netMem, 0, 0, 0)
+  check(@"stack starts", r == 0)
+  check(@"service", net.addService(dut.service()) == 0)
+
+  t := getms()
+  check(@"both sides agree", waitUp(true, 8000))
+  debug("  after ms ", udec_(getms() - t))
+  waitms(300)
+  ip, mask, gw := net.address()
+  check(@"address 10.0.0.2 from the far side", ip == net.ip4(10, 0, 0, 2))
+  check(@"gateway 10.0.0.1", gw == net.ip4(10, 0, 0, 1))
+  mine, his := far.addresses()
+  check(@"far side knows both", mine == net.ip4(10, 0, 0, 1) && his == net.ip4(10, 0, 0, 2))
+
+  good := 0
+  repeat i from 1 to 20
+    good -= ping(i, i * 70)
+  check(@"20 pings, up to 1400 bytes", good == 20)
+
+  u := net.udpOpen(7)
+  good  := 0
+  bytes := 0
+  t := getms()
+  repeat i from 1 to ROUNDS
+    size := i // 4 == 0 ? BIG : (i * 37) // BIG + 1
+    good -= echo(u, i, size)
+    bytes += size
+  t := getms() - t
+  debug("  echoes right ", udec_(good), " of ", udec_(ROUNDS), ", bytes ", udec_(bytes), " each way in ms ", udec_(t))
+  check(@"UDP echo, 1 to 1472 bytes, all byte values", good == ROUNDS)
+  a, b, c := dut.stats()
+  debug("  dut good ", udec_(a), " bad ", udec_(b), " full ", udec_(c), " dropped ", udec_(dut.lost()))
+  check(@"no bad frames", b == 0 && c == 0)
+
+  far.stop()
+  t := getms()
+  check(@"notices that the far side is gone", waitUp(false, 30_000))
+  debug("  after ms ", udec_(getms() - t))
+  far.start(@mac)
+  check(@"comes back", waitUp(true, 8000))
+  waitms(300)
+  check(@"ping after that", ping(99, 500))
+  if wrong
+    debug("RESULT: ", udec_(wrong), " WRONG")
+  else
+    debug("RESULT: all right")
+  repeat
+
+
+PRI check(pText, ok)
+  if ok
+    debug("ok     ", zstr_(pText))
+  else
+    debug("WRONG  ", zstr_(pText))
+    wrong++
+
+
+PRI waitUp(want, ms) : ok | t, p, n
+  t := getms()
+  repeat until getms() - t > ms
+    far.linkUp()
+    p, n := far.rxFrame()
+    if n
+      far.rxDone()
+    if (net.linkUp() <> 0) == want && (want == false || far.linkUp())
+      return true
+
+
+PRI ping(no, size) : ok
+' From the far side; the stack answers by itself
+  bytefill(@frame, 0, 14 + 28)
+  fill(no, size)
+  frame.byte[34] := 8
+  frame.byte[38] := no
+  putSum(@frame + 36, @frame + 34, size + 8)
+  sendIp(1, size + 8)
+  return answer(1, 0, size)
+
+
+PRI echo(u, no, size) : ok | t, n, ip, port
+  bytefill(@frame, 0, 14 + 28)
+  fill(no, size)
+  putWord(@frame + 34, 5000)
+  putWord(@frame + 36, 7)
+  putWord(@frame + 38, size + 8)        ' check sum 0: none
+  sendIp(17, size + 8)
+  t := getms()
+  repeat until getms() - t > 1000
+    far.linkUp()
+    n, ip, port := net.udpRecv(u, @buf, BIG, 0)
+    if n > 0
+      net.udpSend(u, ip, port, @buf, n)
+      return answer(17, u, size)
+
+
+PRI fill(no, size) | i
+  repeat i from 0 to size - 1
+    frame.byte[HDR + i] := i + no * 7
+
+
+PRI sendIp(proto, n)
+  frame.byte[12] := $08
+  frame.byte[14] := $45
+  putWord(@frame + 16, n + 20)
+  frame.byte[22] := 64
+  frame.byte[23] := proto
+  putLong(@frame + 26, net.ip4(10, 0, 0, 1))
+  putLong(@frame + 30, net.ip4(10, 0, 0, 2))
+  putSum(@frame + 24, @frame + 14, 20)
+  far.tx(@frame, n + 34)
+
+
+PRI answer(proto, u, size) : ok | t, p, n, i
+' Wait for the packet that brings our data back
+  t := getms()
+  repeat until getms() - t > 1000
+    far.linkUp()
+    p, n := far.rxFrame()
+    if n
+      if byte[p][23] == proto
+        ok := n == HDR + size
+        if ok
+          repeat i from 0 to size - 1
+            if byte[p][HDR + i] <> frame.byte[HDR + i]
+              ok := false
+              quit
+        far.rxDone()
+        return
+      far.rxDone()
+
+
+PRI putWord(p, v)
+  byte[p]    := v >> 8
+  byte[p][1] := v
+
+
+PRI putLong(p, v)
+  putWord(p, v >> 16)
+  putWord(p + 2, v)
+
+
+PRI putSum(pTo, p, n) | s, i
+  s := 0
+  repeat i from 0 to n - 1
+    if i & 1
+      s += byte[p][i]
+    else
+      s += byte[p][i] << 8
+  repeat while s >> 16
+    s := (s & $FFFF) + (s >> 16)
+  putWord(pTo, !s)
+
+
+PRI fcs(p, n) : r | x
+' The same instructions as in the driver, on the standard example
+  r := $FFFF
+  repeat n
+    x := byte[p++]
+    org
+              rep       #3, #8                  ' 3: ## takes an instruction of its own
+              shr       x, #1           wc
+              crcbit    r, ##$8408
+    end
+  r ^= $FFFF

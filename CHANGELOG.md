@@ -2,6 +2,14 @@
 
 Versions are `date.release.build`: the date as year, month and day, then the release and the build of that release.
 
+## Not released yet
+
+- `ppp_serial.spin2`: PPP over a serial line in place of an Ethernet chip, tested with Windows 11. Existing programs do not change
+- `sd_web_server.spin2` can use PPP: compile with `-D PPP`
+- Every driver has `name()`, a text with the driver's name. The start page of the demo site shows it as `<%=@DRIVER%>`. Put the new `INDEX.P2P` on the
+  card together with the new program: the older program leaves `<%=@DRIVER%>` on the page as it is
+- Example `web_page_ppp.spin2`, and `tools/windows/p2ppp.inf`, which lets Windows dial over a plain serial cable
+
 ## 20261227.1.1
 
 First public release.

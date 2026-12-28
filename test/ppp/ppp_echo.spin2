@@ -1,0 +1,49 @@
+{Spin2_v55}
+'' =================================================================================================
+''  ppp_echo.spin2 - the servers of tcpip_demo.spin2 over a serial line: web server, TCP echo and UDP echo
+''
+''  For tests against a real computer.  Uses the programming port, so compile WITHOUT debug.  The P2 is 192.168.7.1.
+''
+''     spinc -L . -r -p COM6 test/ppp/ppp_echo.spin2          from the project folder
+''     -D NET_TASK: the stack shares this program's cog.  -D LINUX: do not wait for the other side to dial
+''     2000000 baud, or 115200 with -D SLOW
+''
+''  Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+'' =================================================================================================
+CON
+  _clkfreq = 300_000_000
+#ifdef SLOW
+  BAUD = 115_200
+#else
+  BAUD = 2_000_000
+#endif
+
+  TCP_SOCKS = 8, UDP_SOCKS = 4
+  NET_LONGS = net.BASE_LONGS + TCP_SOCKS * net.TCP_LONGS + UDP_SOCKS * net.UDP_LONGS
+
+OBJ
+  ppp : "ppp_serial"
+  net : "p2_tcpip"
+  app : "demo_servers"
+
+VAR
+  long  netMem[NET_LONGS]
+
+
+PUB main() | r
+  ppp.setPins(63, 62, BAUD)
+#ifndef LINUX
+  ppp.setDialUp(true)
+#endif
+  ppp.setAddresses(net.ip4(192,168,7,1), net.ip4(192,168,7,2))
+#ifdef NET_TASK
+  net.runAsTask()
+#endif
+  r := net.startSized(ppp.driver(), @netMem, NET_LONGS, TCP_SOCKS, UDP_SOCKS, 0, 0, 0)
+  if r == 0
+    r := net.addService(ppp.service())
+  if r < 0
+    repeat
+  app.start()
+  repeat
+    tasknext()

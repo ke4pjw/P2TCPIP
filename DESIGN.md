@@ -176,6 +176,9 @@ top of `p2_tcpip.spin2` and of each driver give the order in the table and must 
 | `linkUp() : up` | Link status; must return quickly |
 | `stats() : good, bad, full` | Counters |
 
+Besides the table, every driver of this library has `name() : pStr`, a text for messages and pages. The setup file calls it directly. It is not in
+the table, so the table's version stays the same and drivers written by others keep working.
+
 Rules for every driver:
 
 - **One cog for a chip with its own frame buffer** (Terry E. Trapp, KE4PJW, 2026-12-27), such as the ENC624J600. Only the LAN8720 has two:
@@ -212,6 +215,51 @@ socket 0 is open, in raw mode (MACRAW), and it gets all of the chip's memory: 16
 ping or refuse connections by itself, so those functions are blocked. It adds and checks the CRC and pads short frames.
 Each received frame has a two byte length in front, which counts those two bytes too. The chip does not count frames that it had
 to drop, so `stats()` cannot report them. It has no MAC address: the program must call `net.setMac()`.
+
+## PPP over a serial line (works with Windows, not yet tested with `pppd`)
+
+A serial line in place of an Ethernet chip: `ppp_serial.spin2`, a driver like the others. The stack, the services and the application do not
+change, so no user program is affected.
+
+    ppp.setPins(rx, tx, baud)
+    net.start(ppp.driver(), @netMem, 0, 0, 0)       ' the address comes from the other side ...
+    net.addService(ppp.service())                   ' ... and this hands it to the stack
+
+**How it fits.** The stack only knows Ethernet frames, so the driver acts as a small Ethernet with one neighbour:
+
+- Sending: it takes the 14 byte Ethernet header off and sends the IPv4 packet in a PPP frame. It answers the stack's ARP requests itself,
+  except those for our own address, and drops everything else that is not IPv4.
+- Receiving: it checks the PPP frame and puts an Ethernet header with a made-up neighbour address in front.
+- `getMac()` returns a made-up address, so the program needs no `setMac()`.
+- `linkUp()` is true when both sides have agreed on the settings and an address.
+- `service()` gives a table for `addService()`. Its `tick()` passes a new address to the stack with `S_SETADDR`. DHCP is not used on PPP.
+- The stack learns a neighbour only inside its own subnet, so a mask of 255.255.255.255, usual for PPP, would stop all sending. The driver
+  gives 255.255.255.0 and a gateway in that range; every packet goes down the line anyway.
+
+**One cog.** A loop in PASM moves the bytes and does the framing and the check sum. The negotiation is slow and rare, so it runs in
+`rxFrame()` and `linkUp()`, which the stack calls in its own cog all the time.
+
+**PPP itself.** Framing as in RFC 1662 (flags, escapes, FCS-16); LCP and IPCP as in RFC 1661 and 1332, including echo requests, by which a
+dead line is noticed. Options we do not know are refused, so header compression stays off. No password, no IPv6.
+
+**Windows** dials first, even over a direct cable. With `setDialUp(true)` the PASM loop passes on characters as text while `textOn` is set, and
+`commands()` answers them: `AT...` with OK, `ATD...` with CONNECT, `CLIENT` with CLIENTSERVER. Then PPP begins. After a hang-up, a dead line, or 20
+seconds without PPP it waits for the next call. In `p2ppp.inf` the lower filter must be `ROOTMODEM` (`RootMdm.sys`): with `Modem`, Windows
+cannot open the port (error 633). Its `Properties` line holds the highest speed; Windows never goes above it, whatever the connection asks for. Dropping DTR resets the P2 over its programming cable; opening the port does not.
+
+**Different from Ethernet:**
+
+- A serial line is slow: about 11 KB/s at 115200 baud, and at most about 190 KB/s at 2 Mbaud. A full frame takes 130 ms at 115200 baud.
+- So `tx()` must not wait for room, as the other drivers do: it drops the frame when the queue is full, and TCP sends it again.
+- Without flow control (RTS/CTS) bytes are lost if the P2 cannot keep up; the check sum finds this and the frame is dropped.
+
+**Steps**, each tested before the next:
+
+1. Bytes in and out at 115200 baud to 2 Mbaud, in one cog, without loss.
+2. Framing and check sum, against known frames.
+3. LCP and IPCP, against a real PPP program and not only our own test. Done with Windows; `pppd` is open.
+4. `net.start()` with the driver: ping, TCP echo, web page: done. A line that is pulled and put back: open.
+5. An example, `GUIDE.md`, `README.md`, `TESTING.md`: done.
 
 ## Helper services
 

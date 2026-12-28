@@ -1,0 +1,80 @@
+; p2ppp.inf - lets Windows dial-up networking use a serial port that is connected straight to a P2
+;
+; There is no modem.  Windows only offers PPP on ports that have a modem entry, so this file makes one.  The P2 answers
+; its commands: see setDialUp() in ppp_serial.spin2.
+;
+; Copyright (c) 2026 Terry E. Trapp, KE4PJW.  MIT License: see the file LICENSE.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Modem
+ClassGUID={4D36E96D-E325-11CE-BFC1-08002BE10318}
+Provider=%Maker%
+DriverVer=12/28/2026,1.0.0.2
+
+[Manufacturer]
+%Maker%=Models,NTarm64,NTamd64
+
+[Models.NTarm64]
+%Name%=P2Cable,P2TCPIP_PPP
+
+[Models.NTamd64]
+%Name%=P2Cable,P2TCPIP_PPP
+
+[P2Cable.NT]
+AddReg=P2Cable.AddReg
+
+[P2Cable.NT.Services]
+AddService=Modem,0x00000002,Modem_Service
+AddService=ROOTMODEM,0x00000000,Root_Service
+
+[P2Cable.NT.HW]
+AddReg=Filter.AddReg
+
+[Modem_Service]
+DisplayName=%ServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\modem.sys
+
+[Root_Service]
+DisplayName=%RootName%
+ServiceType=1
+StartType=3
+ErrorControl=0
+ServiceBinary=%12%\RootMdm.sys
+
+; RootMdm.sys passes everything on to the COM port.  With "Modem" here Windows cannot open the port: error 633
+[Filter.AddReg]
+HKR,,LowerFilters,0x00010000,"ROOTMODEM"
+
+[P2Cable.AddReg]
+HKR,,ConfigDialog,,modemui.dll
+HKR,,EnumPropPages32,,"modemui.dll,ModemPropPagesProvider"
+HKR,,PortSubClass,1,02
+HKR,,DeviceType,1,01
+HKR,,InactivityScale,1,0a,00,00,00
+; the sixth number is 0: no hardware flow control, because a P2 programming cable has no CTS.  Then the highest speed, twice:
+; 80,84,1e,00 = $001E8480 = 2000000 baud.  Windows never goes above it, whatever the connection asks for.
+HKR,,Properties,1,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,80,84,1e,00,80,84,1e,00
+HKR,,Reset,,"AT<cr>"
+HKR,Init,1,,"AT<cr>"
+HKR,Monitor,1,,"None"
+HKR,Hangup,1,,"ATH<cr>"
+HKR,Answer,1,,"ATA<cr>"
+HKR,Settings,Prefix,,"AT"
+HKR,Settings,Terminator,,"<cr>"
+HKR,Settings,DialPrefix,,"D"
+HKR,Settings,DialSuffix,,""
+HKR,Settings,Pulse,,"P"
+HKR,Settings,Tone,,"T"
+HKR,Responses,"<cr><lf>OK<cr><lf>",1,00,00,00,00,00,00,00,00,00,00
+HKR,Responses,"<cr><lf>CONNECT<cr><lf>",1,02,00,00,c2,01,00,00,00,00,00
+HKR,Responses,"<cr><lf>ERROR<cr><lf>",1,03,00,00,00,00,00,00,00,00,00
+
+[Strings]
+Maker="P2 Unified TCP/IP Stack"
+Name="P2 serial cable (PPP)"
+ServiceName="Modem"
+RootName="Microsoft Legacy Modem Driver"
