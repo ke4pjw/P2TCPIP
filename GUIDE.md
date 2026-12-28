@@ -316,6 +316,7 @@ A W6300 on quad SPI uses the same driver file and also needs `setMac()`. Only th
 It is about twice as fast as the W6100: a TCP echo runs at about 1550 KB/s.
 
 `eth.name()` gives the driver's name as a text, for a message or a page. The address stays valid. Every driver of this library has it.
+For a WIZnet chip, call it after `start()`: only then does the driver know which of the three it is.
 
 `DESIGN.md` describes what a driver must provide, if you want to write one for another chip.
 
@@ -346,7 +347,7 @@ The complete program is [web_page_ppp.spin2](examples/web_page_ppp.spin2).
 ### Windows
 
 Windows offers PPP only for ports that have a modem entry. There is no modem: `tools\windows\p2ppp.inf` makes such an entry for the cable.
-Tested with Windows 11 on ARM. The file is **not signed**, so Windows may refuse it.
+Tested with Windows 11 on ARM, which installed it without a prompt. The file is **not signed**, so another PC may warn you or refuse it.
 
 1. Run `control telephon.cpl`. On the tab "Modems" choose "Add", and tick "Don't detect my modem; I will select it from a list".
 2. Choose "Have Disk" and the file `p2ppp.inf`, then "P2 serial cable (PPP)" and the COM port of the P2.

@@ -141,7 +141,14 @@ PUB setSpeed(hz)
 
 
 PUB name() : pStr
-'' The driver's name, for messages and pages.  May be called at any time.
+'' The name of the chip that was found, for messages and pages.  Before the stack's start(), or if no chip answered,
+'' it names all three.
+  if chipNo == ID_W5500
+    return @"WIZnet W5500"
+  if chipNo == ID_W6100
+    return @"WIZnet W6100"
+  if chipNo == ID_W6300
+    return @"WIZnet W6300"
   return @"WIZnet W5500/W6100/W6300"
 
 
