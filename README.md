@@ -25,8 +25,9 @@ Most Ethernet libraries belong to one chip. Change the chip, and you change your
 | WIZnet **W6100** | SPI, 4 pins and reset | `eth_wiznet.spin2` | 1 |
 | WIZnet **W6300** | Quad SPI, 6 pins and reset | `eth_wiznet.spin2` | 1 |
 
-The LAN8720 has no buffer for frames, so it needs a second cog. The WIZnet chips only carry frames here: their built-in TCP/IP is not
-used, and every chip behaves the same. The ENC424J600 uses the same driver but has not been tested.
+The LAN8720 has no buffer for frames, so it needs a second cog. **The hardware TCP/IP stack in the WIZnet chips is not used**:
+their socket 0 runs in MACRAW mode and only passes raw Ethernet frames. The P2 does all of the TCP/IP in software, so every chip behaves the
+same, and the chip's 8 hardware sockets are not a limit. The ENC424J600 uses the same driver but has not been tested.
 
 ## The multitasking web server
 
